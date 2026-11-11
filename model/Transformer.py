@@ -105,28 +105,12 @@ class Transformer(pl.LightningModule):
             from .Casanovo import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
             self._utils.parse_var(self.current_architecture_configs)
             self.encoder = SpectrumEncoder(self.current_architecture_configs)
-            '''
-            self.encoder = SpectrumEncoder(
-                d_model=d_model,
-                n_heads=n_heads,
-                dim_feedforward=dim_feedforward,
-                n_layers=n_layers,
-                dropout=dropout,
-            )
-            '''
         elif (self._encoder_type == 'DreaMS'):
             from .DreaMS import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
             self.encoder = SpectrumEncoder(self.DreaMS_configs)
         elif (self._encoder_type == 'my'):
             from .my import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
-            d_model = get_positive_int(self.current_architecture_configs, 'd_model', default=512)
-            dim_feedforward = get_positive_int(self.current_architecture_configs, 'dim_feedforward', default=4 * d_model)
-            echo_fourier_num_freqs = self.current_architecture_configs.get('echo_fourier_num_freqs', 64)
-            d_echo_params = get_positive_int(self.current_architecture_configs, 'd_echo_params', default=2 * echo_fourier_num_freqs)
-            self.current_architecture_configs.update({'dim_feedforward': dim_feedforward})
-            self.current_architecture_configs.update({'d_echo_params': d_echo_params})
             self.encoder = SpectrumEncoder(configs=self.current_architecture_configs, pretrain_mode=self._pretrain_mode)
-
         self.tokenizer = PeptideTokenizer(
             residues=self._meta.tokens,
             replace_isoleucine_and_leucine_with_X=self.replace_isoleucine_and_leucine_with_X,
@@ -137,24 +121,13 @@ class Transformer(pl.LightningModule):
         self.vocab_size = len(self.tokenizer) + 1
 
 
+        #self._utils.parse_var(self.current_architecture_configs)
+        #sys.exit()
         #print(dir(self.encoder))
         #print("Attributes:", vars(self.encoder))
         #print("Methods and props:", [m for m in dir(self.encoder) if not m.startswith('_')])
 
-        '''
-        self.decoder = PeptideDecoder(
-            n_tokens=len(self.tokenizer),
-            d_model=d_model,
-            n_heads=n_heads,
-            dim_feedforward=dim_feedforward,
-            n_layers=n_layers,
-            dropout=dropout,
-            padding_int=self.tokenizer.padding_int,
-            max_charge=max_charge
-        )
-        '''
         self.decoder = PeptideDecoder(configs, n_tokens=len(self.tokenizer), padding_int=self.tokenizer.padding_int)
-        #sys.exit()
         ignore_index = 0
         self.celoss = torch.nn.CrossEntropyLoss(
             ignore_index=ignore_index, label_smoothing=train_label_smoothing
@@ -167,8 +140,6 @@ class Transformer(pl.LightningModule):
         # Logging.
         self.n_log = n_log
         self._history = []
-
-        #sys.exit()
 
     @property
     def device(self) -> torch.device:
@@ -381,10 +352,14 @@ class Transformer(pl.LightningModule):
         real_mz = self.encoder.peak_decoder.to_hot(real[..., [0]])
 
         # 使用交叉熵（或自定义的 mz_masking_loss，但应保持一致）
-        mz_loss = F.cross_entropy(pred_mz, real_mz, reduction='none')  # 或 self.encoder.mz_masking_loss(...)
-        #mz_loss, _ = self.encoder.mz_masking_loss(pred_mz, real_mz)
+        #mz_loss = F.cross_entropy(pred_mz, real_mz, reduction='none')  # 或 self.encoder.mz_masking_loss(...)
+        mz_loss, _ = self.encoder.mz_masking_loss(pred_mz, real_mz)
 
-        loss = mz_loss.mean()  # 无强度损失
+        n_valid = mask.sum().clamp(min=1)
+        if mask.sum() == 0:
+            self.print(f"⚠️ {mode}: mask.sum() == 0, loss=0 被跳过")
+        loss = mz_loss.sum() / n_valid
+
 
         self.log(
             f"{mode}_mz_loss",

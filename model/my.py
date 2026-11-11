@@ -606,62 +606,137 @@ class TransformerEncoder(nn.Module):
 class FocalLoss(nn.Module):
     def __init__(self, gamma, alpha=None, binary=False, return_softmax_out=False):
         """
-        https://arxiv.org/pdf/1708.02002v2.pdf
-        :param alpha: A vector summing up to one for multi-class classification, a positive-class scalar from (0, 1)
-                      range for binary classification.
-        :param return_softmax_out: If True, the return value of forward method is `(loss, softmax probabilities)` instead
-               of `loss`.
+        Focal Loss for binary and multiclass classification.
+
+        Reference: Lin et al., "Focal Loss for Dense Object Detection",
+                   ICCV 2017. https://arxiv.org/pdf/1708.02002v2.pdf
+
+        :param gamma: Focusing parameter >= 0. gamma=0 recovers plain (weighted) CE.
+        :param alpha: Class balancing weight. Default None (no reweighting).
+                      - binary=True:  a scalar in (0, 1), applied to the positive class;
+                                      the negative class is weighted by (1 - alpha).
+                      - binary=False: must be None — alpha is not implemented for
+                                      multiclass (raises NotImplementedError otherwise).
+        :param binary: If True, use binary focal loss on logits of shape (...).
+                       If False, use multiclass focal loss on logits (..., C) with
+                       one-hot targets (..., C).
+        :param return_softmax_out: If True, forward() returns `(loss, probs)` where
+                                   `probs = softmax(logits)` (multiclass) or
+                                   `probs = sigmoid(logits)` (binary), matching the
+                                   input logits shape. Default False.
+
+        Notes
+        -----
+        - `forward()` returns an **unreduced** loss (same shape as the targets
+          after argmax for multiclass, or as `targets` for binary). The caller is
+          responsible for normalization, e.g.
+              `(loss * mask).sum() / mask.sum().clamp(min=1)`
+          Do **not** use `.mean()` on the return value unless the mask is all-ones;
+          otherwise padding positions would leak into the denominator.
+        - The focal term `(1 - p_t)**gamma` is **detached** from the gradient graph
+          (both branches), following the original Lin et al. implementation where
+          focal loss acts as a pure reweighting on top of the cross-entropy gradient.
         """
         super().__init__()
+        self._utils = UTILS()
         self.binary = binary
-        self.gamma = gamma
-        assert gamma >= 0
-        self.alpha = alpha
-        if self.alpha is not None:
+        self.gamma = float(gamma)
+        assert self.gamma >= 0
+        # Store alpha as a Python float to avoid ambiguous tensor-bool asserts and
+        # to keep later `targets * self.alpha` operations dtype-agnostic.
+        if alpha is not None:
             if not self.binary:
                 raise NotImplementedError('Alpha weighting is currently implemented only for binary classification.')
-            assert (isinstance(alpha, float) and 0 < alpha < 1) or (isinstance(alpha, torch.Tensor) and alpha.sum() == 1)
+            if isinstance(alpha, torch.Tensor):
+                assert alpha.numel() == 1, f'alpha must be scalar, got shape {alpha.shape}'
+                alpha = alpha.item()
+            assert 0 < alpha < 1, f'alpha must be in (0,1), got {alpha}'
+        self.alpha = alpha
         self.return_softmax_out = return_softmax_out
 
-    def forward(self, inputs, targets):
+    def forward(self, inputs, targets, mask=None):
         """
-        :param inputs: Class logits of shape (..., num_classes).
-        :param targets: One-hot class labels (..., num_classes).
+        :param inputs: logits, shape (..., num_classes) for multiclass,
+                       or shape (...) for binary (logits, NOT probabilities).
+        :param targets: one-hot (multiclass) or binary probabilities ∈ [0,1] (binary).
+        :param mask: optional, broadcastable with the **unreduced loss** shape
+                     (i.e. `targets.argmax(-1).shape` for multiclass,
+                     `targets.shape` for binary). If given, loss is
+                     multiplied by mask (0 / 1 or 0 / weights).
         :return: Unreduced focal loss of shape (...).
         """
-
+        # ---------- Multiclass ----------
         if not self.binary:
+            # log_softmax 数值稳定：内部减 max，不产生 -inf
+            log_p = F.log_softmax(inputs, dim=-1)               # (..., C)
+            target_idx = torch.argmax(targets, dim=-1)          # (...)
 
-            # Compute cross-entropy
-            p = F.softmax(inputs, dim=-1)
-            loss = F.nll_loss(p.log(), torch.argmax(targets, dim=-1), reduction='none')
-            if self.gamma == 0:
-                if self.return_softmax_out:
-                    return loss, p
-                return loss
+            #self._utils.parse_var(inputs)
+            #self._utils.parse_var(log_p)
+            #self._utils.parse_var(targets)
+            #self._utils.parse_var(target_idx)
+            #sys.exit()
+            # gather 一次拿到 target 类的 log 概率（在 log 域稳定），
+            # 直接取负号即为 cross-entropy；比 `nll_loss(transpose(...))`
+            # 对任意维度输入都更鲁棒，且下面 focal term 复用同一 `log_p_t`
+            # 避免了两次 gather。
+            log_p_t = log_p.gather(-1, target_idx.unsqueeze(-1)).squeeze(-1)  # (...)
+            loss = -log_p_t                                                  # (...)
 
-            # Weight with focal loss terms
-            p_t = (targets * p).sum(dim=-1)
-            fl_term = (1 - p_t) ** self.gamma
-            loss = fl_term * loss
-
-            if self.return_softmax_out:
-                return loss, p
-            return loss
-
-        else:
-            weight = torch.ones(targets.shape, dtype=targets.dtype, device=targets.device)
-            targets_mask = targets > 0
-
-            if self.alpha is not None:
-                weight[targets_mask] = self.alpha
-                weight[~targets_mask] = 1 - self.alpha
+            #self._utils.parse_var(target_idx.unsqueeze(-1),'target_idx.unsqueeze(-1)')
+            #self._utils.parse_var(log_p.gather(-1, target_idx.unsqueeze(-1)), 'log_p.gather(-1, target_idx.unsqueeze(-1))')
+            #self._utils.parse_var(log_p_t)
 
             if self.gamma > 0:
-                weight[targets_mask] *= (1 - inputs[targets_mask]) ** self.gamma
-                weight[~targets_mask] *= inputs[~targets_mask] ** self.gamma
+                p_t = log_p_t.exp()
+                #self._utils.parse_var(p_t)
+                # clamp 防御 p_t 因浮点误差微 > 1
+                fl_term = (1.0 - p_t).clamp(min=0.0) ** self.gamma
+                #self._utils.parse_var((1.0 - p_t).clamp(min=0.0),'(1.0 - p_t).clamp(min=0.0)')
+                #self._utils.parse_var(self.gamma,'self.gamma')
+                #self._utils.parse_var(fl_term)
+                # 沿用原 Lin et al. 的 "reweighting" 语义：focal 权重不参与梯度，
+                # 只放大难样本的 CE 梯度（与 binary 分支的 `fl_term.detach()` 一致）。
+                #self._utils.parse_var(loss,'a')
+                loss = fl_term.detach() * loss
+                #self._utils.parse_var(loss,'b')
 
-            return F.binary_cross_entropy(inputs, targets, weight=weight.detach())
+            #sys.exit()
+
+            if mask is not None:
+                loss = loss * mask
+
+            if self.return_softmax_out:
+                return loss, log_p.exp()
+            return loss
+
+        # ---------- Binary ----------
+        else:
+            # 用 logits 版本，内部 sigmoid + log 稳定
+            bce = F.binary_cross_entropy_with_logits(
+                inputs, targets, reduction='none'
+            )                                                   # (...)
+
+            # 正确类的概率 p_t = p·y + (1-p)·(1-y)
+            p = torch.sigmoid(inputs)
+            p_t = p * targets + (1.0 - p) * (1.0 - targets)     # (...) ∈ [0, 1]
+
+            fl_term = (1.0 - p_t).clamp(min=0.0) ** self.gamma  # (...)
+
+            if self.alpha is not None:
+                alpha_t = targets * self.alpha + (1.0 - targets) * (1.0 - self.alpha)
+                fl_term = alpha_t * fl_term
+
+            # 沿用原 Lin et al. 的 "reweighting" 语义：focal 权重不参与梯度，
+            # 只放大难样本的 BCE 梯度（与 multiclass 分支的 `fl_term.detach()` 一致）。
+            loss = fl_term.detach() * bce
+
+            if mask is not None:
+                loss = loss * mask
+
+            if self.return_softmax_out:
+                return loss, p                                  # 与 multiclass 接口对齐
+            return loss                                         # 与 multiclass 接口对齐：unreduced，由调用方归一化
 
 class MultiheadAttention(nn.Module):
     """

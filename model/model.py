@@ -326,6 +326,31 @@ class MODEL:
         #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' ended '+ '+'*100)
         return(batch)
 
+    def _create_best_symlink(self, trainer, link_name="best.ckpt"):
+        """在 trainer 的 checkpoint 目录下创建指向 best 模型的符号链接。"""
+        if not trainer.is_global_zero:
+            return
+
+        # 从当前 trainer 的回调中筛选出 best_cb（有 monitor 的那个）
+        best_cb = next(
+            (cb for cb in trainer.callbacks
+             if isinstance(cb, ModelCheckpoint) and cb.monitor is not None),
+            None,
+        )
+        if best_cb is None:
+            print(f"[warn] 未找到 best ModelCheckpoint，跳过 {link_name} 创建")
+            return
+
+        best_src = best_cb.best_model_path
+        if not best_src:
+            print(f"[warn] best_model_path 为空（可能未触发保存），跳过 {link_name}")
+            return
+
+        best_link = os.path.join(os.path.dirname(best_src), link_name)
+        if os.path.lexists(best_link):
+            os.remove(best_link)
+        os.symlink(os.path.basename(best_src), best_link)
+
     def pretrain(self, pretrain_spec=None, prevalid_spec=None):
         #Training self.Transformer_N
         print('pretrain_spec',end=':')
@@ -336,7 +361,7 @@ class MODEL:
         train_spec_set_loader = torch.utils.data.DataLoader(
             pretrain_spec_set,
             batch_size=self.Pretrain_configs.get('pretrain_batch_size'),
-            num_workers=self.Pretrain_configs.get('min_workers'),
+            num_workers=self.Pretrain_configs.get('num_workers'),
             collate_fn=self.spec_collate,
             shuffle=True,
         )
@@ -347,18 +372,12 @@ class MODEL:
             valid_spec_set_loader = torch.utils.data.DataLoader(
                 prevalid_spec_set,
                 batch_size=self.Pretrain_configs.get('prevalid_batch_size'),
-                num_workers=self.Pretrain_configs.get('min_workers'),
+                num_workers=self.Pretrain_configs.get('num_workers'),
                 collate_fn=self.spec_collate
             )
 
         self.pretrainer.fit(self.Transformer_encoder, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
-        if self.pretrainer.is_global_zero:
-            best_src = self.pretrainer.checkpoint_callback.best_model_path
-            if best_src:
-                best_link = os.path.join(os.path.dirname(best_src), "best.ckpt")
-                if os.path.lexists(best_link):
-                    os.remove(best_link)
-                os.symlink(os.path.basename(best_src), best_link)
+        self._create_best_symlink(self.pretrainer)
 
     def train(self, train_spec=None, valid_spec=None, pretrained_ckpt=None, model_N=None, model_C=None):
         if pretrained_ckpt:
@@ -395,7 +414,7 @@ class MODEL:
         train_spec_set_loader = torch.utils.data.DataLoader(
             train_spec_set,
             batch_size=self.train_batch_size,
-            num_workers=self.Trainer_configs.get('min_workers'),
+            num_workers=self.Trainer_configs.get('num_workers'),
             collate_fn=self.spec_collate,
             shuffle=True,
         )
@@ -405,25 +424,18 @@ class MODEL:
             valid_spec_set_loader = torch.utils.data.DataLoader(
                 valid_spec_set,
                 batch_size=self.valid_batch_size,
-                num_workers=self.Trainer_configs.get('min_workers'),
+                num_workers=self.Trainer_configs.get('num_workers'),
                 collate_fn=self.spec_collate
             )
         self.trainer_N.fit(self.Transformer_N, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
-        if self.trainer_N.is_global_zero:
-            best_src = self.trainer_N.checkpoint_callback.best_model_path
-            if best_src:
-                best_link = os.path.join(os.path.dirname(best_src), "best.ckpt")
-                if os.path.lexists(best_link):
-                    os.remove(best_link)
-                os.symlink(os.path.basename(best_src), best_link)
-
+        self._create_best_symlink(self.trainer_N)
 
         #Training self.Transformer_C
         train_spec_set = HDF(train_spec, reverse = True)
         train_spec_set_loader = torch.utils.data.DataLoader(
             train_spec_set,
             batch_size=self.train_batch_size,
-            num_workers=self.Trainer_configs.get('min_workers'),
+            num_workers=self.Trainer_configs.get('num_workers'),
             collate_fn=self.spec_collate,
             shuffle=True,
         )
@@ -433,17 +445,11 @@ class MODEL:
             valid_spec_set_loader = torch.utils.data.DataLoader(
                 valid_spec_set,
                 batch_size=self.valid_batch_size,
-                num_workers=self.Trainer_configs.get('min_workers'),
+                num_workers=self.Trainer_configs.get('num_workers'),
                 collate_fn=self.spec_collate
             )
         self.trainer_C.fit(self.Transformer_C, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
-        if self.trainer_C.is_global_zero:
-            best_src = self.trainer_C.checkpoint_callback.best_model_path
-            if best_src:
-                best_link = os.path.join(os.path.dirname(best_src), "best.ckpt")
-                if os.path.lexists(best_link):
-                    os.remove(best_link)
-                os.symlink(os.path.basename(best_src), best_link)
+        self._create_best_symlink(self.trainer_C)
 
 
     def predict(self, spec_file, output_spec_file=None):
@@ -474,7 +480,7 @@ class MODEL:
         spec_set_loader = torch.utils.data.DataLoader(
             spec_set,
             batch_size=self.test_batch_size,
-            num_workers=self.Trainer_configs.get('min_workers'),
+            num_workers=self.Trainer_configs.get('num_workers'),
             collate_fn=self.spec_collate,
             shuffle=False,
             persistent_workers=False
@@ -505,33 +511,54 @@ class MODEL:
         print("推理完成！")
 
     def configure_callbacks(self, mode:str =None, model_dir:str =None):
+        assert mode in ('pretrain', 'train'), f"unknown mode: {mode!r}"
         checkpoints_dir = os.path.join(model_dir, 'checkpoints')
-        hist_cb = None
 
         if(mode=='pretrain'):
-            hist_cb = ModelCheckpoint(
+            # 回调1：专职保存“最佳”模型（top-k），不再管理 last
+            best_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
-                filename='pretrained-encoder-{epoch:02d}-{pretrain_val_total_loss:.4f}',
+                filename='pretrained-encoder-best-{epoch:02d}-{pretrain_val_mz_loss:.4f}',
                 every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
                 monitor="pretrain_val_mz_loss",
                 mode="min",
                 save_top_k=self.Pretrain_configs.get('save_top_k', 1),
+                save_last=False,  # 关键：不在此回调中管理 last
+                enable_version_counter=False,
+            )
+
+            # 回调2：专职保存“最新”状态（last.ckpt）
+            last_cb = ModelCheckpoint(
+                dirpath=checkpoints_dir,
+                save_top_k=0,  # 关键：不参与 top-k 竞争，让 save_last 恢复持续更新
                 save_last=True,
-                enable_version_counter=False,  # Added by ChangYuqi
+                every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
+                enable_version_counter=False,
             )
         elif(mode=='train'):
-            hist_cb = ModelCheckpoint(
+            # 回调1：专职保存“最佳”模型（top-k）
+            best_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
                 filename=self.current_datetime + "-{epoch:02d}-{step}-{valid_CELoss:.3f}",
                 every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
                 monitor="valid_CELoss",
                 mode="min",
                 save_top_k=self.Trainer_configs.get('save_top_k', 1),
-                save_last=True,  # Added by ChangYuqi
-                enable_version_counter=False,  # Added by ChangYuqi
+                save_last=False,  # 关键：不在此回调中管理 last
+                enable_version_counter=False,
             )
 
-        callbacks = [hist_cb]
+            # 回调2：专职保存“最新”状态（last.ckpt）
+            last_cb = ModelCheckpoint(
+                dirpath=checkpoints_dir,
+                save_top_k=0,  # 关键：不参与 top-k，让 save_last 持续更新
+                save_last=True,
+                every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
+                enable_version_counter=False,
+            )
+
+        self.best_cb = best_cb
+        callbacks = [best_cb, last_cb]
 
         return(callbacks)
 
@@ -561,11 +588,6 @@ class MODEL:
 
         # ===== 2. 创建 callbacks =====
         callbacks = self.configure_callbacks(mode=mode, model_dir=model_dir)
-
-        if len(loggers) > 0:
-            callbacks.append(
-                LearningRateMonitor(log_momentum=True, log_weight_decay=True),
-            )
 
         # ===== 3. 如果有 logger，添加 LearningRateMonitor =====
         if len(loggers) > 0:
@@ -668,6 +690,7 @@ class MODEL:
             self._utils.make_dir(model_dir_encoder)
             self.pretrainer = self.initialize_trainer(mode=mode, model_dir=model_dir_encoder)
             self.Transformer_encoder = self.initialize_one_model(mode=mode, encoder=encoder, model_dir=model_dir_encoder)
+            self.train_batch_size, self.valid_batch_size, self.test_batch_size =self.Transformer_encoder.train_sizes
         elif(mode=='train' or mode=='predict'):
             model_dir_N = os.path.join(models_dir, 'ckpt_N')
             model_dir_C = os.path.join(models_dir, 'ckpt_C')
@@ -685,16 +708,16 @@ class MODEL:
 
         if (prescan_spec is not None):
             prescan_batch_size=self.train_batch_size
-            prescan_min_workers=self.Trainer_configs.get('min_workers')
+            prescan_num_workers=self.Trainer_configs.get('num_workers')
             if(mode=='pretrain'):
                 prescan_batch_size=self.Pretrain_configs.get('pretrain_batch_size')
-                prescan_min_workers=self.Pretrain_configs.get('min_workers')
+                prescan_num_workers=self.Pretrain_configs.get('num_workers')
 
             prescan_spec_set = HDF(prescan_spec)
             prescan_spec_set_loader = torch.utils.data.DataLoader(
                 prescan_spec_set,
                 batch_size=prescan_batch_size,
-                num_workers=prescan_min_workers,
+                num_workers=prescan_num_workers,
                 collate_fn=self.spec_collate,
                 shuffle=True,
             )
