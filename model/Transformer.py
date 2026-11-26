@@ -33,7 +33,7 @@ def get_positive_int(configs, key, default=None):
     return int(raw)
 
 class Transformer(pl.LightningModule):
-    def __init__(self, configs=None, meta=None, pretrain_mode: bool = False, encoder=None, **kwargs: Dict):
+    def __init__(self, configs=None, meta=None, mode=None, encoder=None):
         super().__init__()
         self.save_hyperparameters()
 
@@ -42,15 +42,14 @@ class Transformer(pl.LightningModule):
         self._proton = self._meta.proton
         self._mass_dict = self._meta.mass_dict
         self.residues = self._meta.tokens
-        self._pretrain_mode = pretrain_mode
+        self._mode = mode
         self._encoder_type = encoder
         assert self._encoder_type in ('DreaMS', 'Casanovo', 'my'), \
             f"encoder_type must be 'DreaMS' or 'Casanovo', got {self._encoder_type}"
         print(f"The encoder type is: {self._encoder_type}")
-        #sys.exit()
 
         self._utils = UTILS()
-        #self._utils.parse_var(self._pretrain_mode, 'self._pretrain_mode')
+        print(f'Model mode is: {self._mode}')
 
         Model_configs = self._configs.get('Model',{})
         Peptide_configs = Model_configs.get('Peptide',{})
@@ -83,14 +82,6 @@ class Transformer(pl.LightningModule):
         self.isotope_error_range = tuple(MCTTS_Tree_configs.get('isotope_error_range', (0, 1)))
 
         n_log = self.Trainer_configs.get('n_log', 10)
-
-        max_charge = self.Precursor_configs.get('max_charge', 10)
-        d_model = self.Transformer_configs.get('d_model', 1024)
-        n_heads = self.Transformer_configs.get('n_heads', 8)
-        dim_feedforward = self.Transformer_configs.get('dim_feedforward', 1024)
-        n_layers = self.Transformer_configs.get('n_layers', 9)
-        dropout = self.Transformer_configs.get('dropout',0.0)
-
         train_label_smoothing = self.Trainer_configs.get('train_label_smoothing', 0.01)
 
         self.warmup_iters = None
@@ -100,17 +91,21 @@ class Transformer(pl.LightningModule):
         #sys.exit()
 
         # Build the model.
-        self.encoder = None
+        self.spectrum_encoder = None
         if (self._encoder_type == 'Casanovo'):
             from .Casanovo import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
             self._utils.parse_var(self.current_architecture_configs)
-            self.encoder = SpectrumEncoder(self.current_architecture_configs)
+            self.spectrum_encoder = SpectrumEncoder(self.current_architecture_configs)
         elif (self._encoder_type == 'DreaMS'):
             from .DreaMS import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
-            self.encoder = SpectrumEncoder(self.DreaMS_configs)
+            self.spectrum_encoder = SpectrumEncoder(self.DreaMS_configs)
         elif (self._encoder_type == 'my'):
-            from .my import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
-            self.encoder = SpectrumEncoder(configs=self.current_architecture_configs, pretrain_mode=self._pretrain_mode)
+            from .my import PrecursorEncoder, SpectrumEncoder, PeakDecoder, PeptideDecoder, PeptideTokenizer, FocalLoss
+            self.precursor_encoder = PrecursorEncoder(configs=self.current_architecture_configs)
+            self.spectrum_encoder = SpectrumEncoder(configs=self.current_architecture_configs)
+            self.peak_decoder = PeakDecoder(configs=self.current_architecture_configs) if(self._mode=='pretrain') else None
+
+
         self.tokenizer = PeptideTokenizer(
             residues=self._meta.tokens,
             replace_isoleucine_and_leucine_with_X=self.replace_isoleucine_and_leucine_with_X,
@@ -120,20 +115,30 @@ class Transformer(pl.LightningModule):
 
         self.vocab_size = len(self.tokenizer) + 1
 
-
         #self._utils.parse_var(self.current_architecture_configs)
         #sys.exit()
-        #print(dir(self.encoder))
-        #print("Attributes:", vars(self.encoder))
-        #print("Methods and props:", [m for m in dir(self.encoder) if not m.startswith('_')])
+        #print(dir(self.spectrum_encoder))
+        #print("Attributes:", vars(self.spectrum_encoder))
+        #print("Methods and props:", [m for m in dir(self.spectrum_encoder) if not m.startswith('_')])
 
-        self.decoder = PeptideDecoder(configs, n_tokens=len(self.tokenizer), padding_int=self.tokenizer.padding_int)
+        self.peptide_decoder = PeptideDecoder(
+            configs=self.current_architecture_configs,
+            n_tokens=len(self.tokenizer),
+            padding_int=self.tokenizer.padding_int
+        )
+
+        # 损失函数
         ignore_index = 0
         self.celoss = torch.nn.CrossEntropyLoss(
-            ignore_index=ignore_index, label_smoothing=train_label_smoothing
+            ignore_index=ignore_index,
+            label_smoothing=train_label_smoothing
         )
         self.val_celoss = torch.nn.CrossEntropyLoss(ignore_index=ignore_index)
-        # Optimizer settings.
+
+        self.mz_masking_loss = FocalLoss(
+            gamma=self.current_architecture_configs.get('focal_loss_gamma', 5),
+            return_softmax_out=True,
+        )
 
         self.stop_token = self.tokenizer.stop_int
 
@@ -158,14 +163,14 @@ class Transformer(pl.LightningModule):
         self.num_gpus = self.trainer.num_devices
 
         # ===== 1. 参数可训练性配置 =====
-        if self._pretrain_mode:
-            for param in self.decoder.parameters():
+        if self._mode=='pretrain':
+            for param in self.peptide_decoder.parameters():
                 param.requires_grad = False
             logger.info("Pretrain mode: Encoder trainable (masked autoencoding)")
         else:
-            freeze_encoder = False
+            freeze_encoder = self.Trainer_configs.get('freeze_encoder', False)
             if freeze_encoder:
-                for param in self.encoder.parameters():
+                for param in self.spectrum_encoder.parameters():
                     param.requires_grad = False
                 logger.info("Finetune mode: Encoder frozen")
             else:
@@ -173,10 +178,11 @@ class Transformer(pl.LightningModule):
 
     def configure_optimizers(self):
         # 创建优化器
-        if self._pretrain_mode:
+        if self._mode=='pretrain':
             optimizer = torch.optim.Adam(
-                #list(self.encoder.parameters()) + list(self.loss_balancer.parameters()),
-                list(self.encoder.parameters()),
+                list(self.spectrum_encoder.parameters())
+                + list(self.precursor_encoder.parameters())
+                + list(self.peak_decoder.parameters()),
                 lr=self.Pretrain_configs.get('learning_rate', 3e-4),
                 weight_decay=self.Pretrain_configs.get('weight_decay', 1e-5)
             )
@@ -236,17 +242,19 @@ class Transformer(pl.LightningModule):
             """监督学习前向传播"""
             _, _, peptides, _, _, _, _ = batch
             spectra, precursors, tokens, charges, precursors_mass, precursors_charge, precursors_mz = self._process_batch(batch, datatype='labeled')
-            memories, mem_masks, _ = self.encoder(spectra, precursors_mass, precursors_charge, precursors_mz)
+            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
+            memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
             return memories, mem_masks, precursors, peptides
 
         def pretrain_forward():
             """预训练前向传播"""
-            spectra, charges = self._process_batch(batch, datatype='unlabeled')
-            spectrum_embedding, peak_embeddings, _ = self.encoder(spectra, charges)
-            return spectrum_embedding, peak_embeddings
+            spectra, precursors_mass, precursors_charge, precursors_mz = self._process_batch(batch, datatype='unlabeled')
+            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
+            memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
+            return memories, mem_masks
 
         """根据模式选择前向传播"""
-        if self._pretrain_mode:
+        if self._mode=='pretrain':
             return pretrain_forward()
         else:
             return supervised_forward()
@@ -339,27 +347,25 @@ class Transformer(pl.LightningModule):
         masked_spectra, mask = self.generate_mask(spectra, mode=mask_mode)
 
         if (self._encoder_type == 'Casanovo'):
-            memories, _, _ = self.encoder(masked_spectra, precursors_charge)
+            memories, _, _ = self.spectrum_encoder(masked_spectra, precursors_charge)
         elif (self._encoder_type == 'DreaMS'):
             pass
         elif (self._encoder_type == 'my'):
-            memories, mem_masks, _ = self.encoder(masked_spectra, precursors_mass, precursors_charge, precursors_mz)
+            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
+            memories, mem_masks, _ = self.spectrum_encoder(masked_spectra, spectrum_cond)
 
         masked_embs = memories[mask]
         real = spectra[mask]
 
-        pred_mz = self.encoder.peak_decoder(masked_embs)
-        real_mz = self.encoder.peak_decoder.to_hot(real[..., [0]])
+        pred_mz = self.peak_decoder(masked_embs)
+        real_mz = self.peak_decoder.to_hot(real[..., [0]])
 
-        # 使用交叉熵（或自定义的 mz_masking_loss，但应保持一致）
-        #mz_loss = F.cross_entropy(pred_mz, real_mz, reduction='none')  # 或 self.encoder.mz_masking_loss(...)
-        mz_loss, _ = self.encoder.mz_masking_loss(pred_mz, real_mz)
+        mz_loss, _ = self.mz_masking_loss(pred_mz, real_mz)
 
         n_valid = mask.sum().clamp(min=1)
         if mask.sum() == 0:
             self.print(f"⚠️ {mode}: mask.sum() == 0, loss=0 被跳过")
         loss = mz_loss.sum() / n_valid
-
 
         self.log(
             f"{mode}_mz_loss",
@@ -392,20 +398,21 @@ class Transformer(pl.LightningModule):
         current_batch_size = spectra.shape[0]
 
         if (self._encoder_type == 'Casanovo'):
-            memories, mem_masks, _ = self.encoder(spectra, precursors_charge)
+            memories, mem_masks, _ = self.spectrum_encoder(spectra, precursors_charge)
         elif (self._encoder_type == 'DreaMS'):
             pass
         elif (self._encoder_type == 'my'):
-            memories, mem_masks, _ = self.encoder(spectra, precursors_mass, precursors_charge, precursors_mz)
+            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
+            memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
 
-        scores = self.decoder(
+        global_token = self.precursor_encoder.forward_peptide(precursors_mass, precursors_charge)
+        scores = self.peptide_decoder(
             tokens=tokens,
             memory=memories,
             memory_key_padding_mask=mem_masks,
-            precursors=precursors,
+            global_token=global_token
         )
 
-        #pred, truth = self._forward_step(batch)
         pred = scores
         truth = tokens
 
@@ -445,7 +452,7 @@ class Transformer(pl.LightningModule):
         """
         统一的训练步骤，根据模式自动选择
         """
-        if self._pretrain_mode:
+        if self._mode=='pretrain':
             return self._pretraining_step(batch, mode="pretrain")
         else:
             return self._supervised_step(batch, mode="train")
@@ -454,7 +461,7 @@ class Transformer(pl.LightningModule):
         """
         统一的验证步骤
         """
-        if self._pretrain_mode:
+        if self._mode=='pretrain':
             return self._pretraining_step(batch, mode="pretrain_val")
         else:
             return self._supervised_step(batch, mode="valid")
@@ -462,7 +469,14 @@ class Transformer(pl.LightningModule):
     # ==================== 回调方法 ====================
     def on_train_epoch_end(self) -> None:
         """记录训练损失"""
-        if not self._pretrain_mode:
+        if self._mode=='pretrain':
+            # 预训练模式的日志
+            if "pretrain_mz_loss" in self.trainer.callback_metrics:
+                pretrain_loss = self.trainer.callback_metrics["pretrain_mz_loss"].detach().item()
+                metrics = {"step": self.trainer.global_step, "pretrain": pretrain_loss}
+                self._history.append(metrics)
+                self._log_history()
+        else:
             if "train_CELoss" in self.trainer.callback_metrics:
                 train_loss = self.trainer.callback_metrics["train_CELoss"].detach().item()
             else:
@@ -470,31 +484,24 @@ class Transformer(pl.LightningModule):
             metrics = {"step": self.trainer.global_step, "train": train_loss}
             self._history.append(metrics)
             self._log_history()
-        else:
-            # 预训练模式的日志
-            if "pretrain_mz_loss" in self.trainer.callback_metrics:
-                pretrain_loss = self.trainer.callback_metrics["pretrain_mz_loss"].detach().item()
-                metrics = {"step": self.trainer.global_step, "pretrain": pretrain_loss}
-                self._history.append(metrics)
-                self._log_history()
 
     def on_validation_epoch_end(self) -> None:
         """记录验证指标"""
         callback_metrics = self.trainer.callback_metrics
 
-        if not self._pretrain_mode:
-            if "valid_CELoss" in callback_metrics:
-                metrics = {
-                    "step": self.trainer.global_step,
-                    "valid": callback_metrics["valid_CELoss"].detach().item(),
-                }
-                self._history.append(metrics)
-                self._log_history()
-        else:
+        if self._mode=='pretrain':
             if "pretrain_val_mz_loss" in callback_metrics:
                 metrics = {
                     "step": self.trainer.global_step,
                     "valid_pretrain": callback_metrics["pretrain_val_mz_loss"].detach().item(),
+                }
+                self._history.append(metrics)
+                self._log_history()
+        else:
+            if "valid_CELoss" in callback_metrics:
+                metrics = {
+                    "step": self.trainer.global_step,
+                    "valid": callback_metrics["valid_CELoss"].detach().item(),
                 }
                 self._history.append(metrics)
                 self._log_history()
@@ -522,27 +529,28 @@ class Transformer(pl.LightningModule):
         if len(self._history) == 0:
             return
         if len(self._history) == 1:
-            if not self._pretrain_mode:
-                header = "Step\tTrain loss\tValid loss\t"
-            else:
+            if self._mode=='pretrain':
                 header = "Step\tPretrain loss\t"
+            else:
+                header = "Step\tTrain loss\tValid loss\t"
             logger.info(header)
 
         metrics = self._history[-1]
         if metrics["step"] % self.n_log == 0:
-            if not self._pretrain_mode:
+            if self._mode=='pretrain':
+                msg = "%i\t%.6f"
+                vals = [
+                    metrics["step"],
+                    metrics.get("pretrain", np.nan),
+                ]
+            else:
                 msg = "%i\t%.6f\t%.6f"
                 vals = [
                     metrics["step"],
                     metrics.get("train", np.nan),
                     metrics.get("valid", np.nan),
                 ]
-            else:
-                msg = "%i\t%.6f"
-                vals = [
-                    metrics["step"],
-                    metrics.get("pretrain", np.nan),
-                ]
+
             logger.info(msg, *vals)
 
 class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
@@ -570,17 +578,6 @@ class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
     def get_lr(self):
         lr_factor = self.get_lr_factor(epoch=self.last_epoch)
         return [base_lr * lr_factor for base_lr in self.base_lrs]
-
-    '''
-    #OLD codes
-    def get_lr_factor(self, epoch):
-        lr_factor = 0.5 * (
-                1 + np.cos(np.pi * epoch / self.cosine_schedule_period_iters)
-        )
-        if epoch <= self.warmup_iters:
-            lr_factor *= epoch / self.warmup_iters
-        return lr_factor
-    '''
 
     def get_lr_factor(self, epoch):
         if self.cosine_schedule_period_iters <= 0:

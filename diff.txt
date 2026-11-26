@@ -1,0 +1,1520 @@
+diff --git a/PepGo.py b/PepGo.py
+index 4bcca8f..abcf6e2 100755
+--- a/PepGo.py
++++ b/PepGo.py
+@@ -14,7 +14,8 @@ from model.model import MODEL
+ 
+ def main():
+     parser = argparse.ArgumentParser(description="PepGo for de novo peptide sequencing")
+-    subparsers = parser.add_subparsers(dest="command", help="Available sub-commands")
++    subparsers = parser.add_subparsers(dest="command", required=True, help="Available sub-commands")
++    supported_commands = ['pretrain', 'finetune', 'train', 'predict', 'mgfconvert']
+ 
+     #Global arguments
+     current_dir = os.path.dirname(os.path.abspath(__file__))
+@@ -43,10 +44,21 @@ def main():
+     pretrain = subparsers.add_parser('pretrain', help='Pretraining a Transformer encoder')
+     pretrain.add_argument('-T', '--Transformers', type=str, dest='Transformers',default='ckpt',
+                         help="Directory to save a Transformer encoder model(./ckpt)")
++    pretrain.add_argument('-r', '--resume_from', type=str, dest='resume_from', default=None, help='The pretrained model checkpoint file (.ckpt) used for resuming pretraining.')
+     pretrain.add_argument('-t', '--pretrain', type=str, dest='pretrain',default=None, help="Spec file for pre-training")
+     pretrain.add_argument('-v', '--prevalid', type=str, dest='prevalid',default=None, help="Spec file for pre-validation")
+     pretrain.add_argument('-e', '--encoder', type=str, dest='encoder',default=None, help="The encoder for spectra")
+ 
++    #Finetue arguments
++    finetune = subparsers.add_parser('finetune', help='Fine-tuning Transformer models after pre-training')
++    finetune.add_argument('-T', '--Transformers', type=str, dest='Transformers',default='ckpt',
++                        help="Directory to save two Transformer models(./ckpt)")
++    finetune.add_argument('-t', '--train', type=str, dest='train',default=None, help="Spec file for training in the fine-tune step")
++    finetune.add_argument('-v', '--valid', type=str, dest='valid',default=None, help="Spec file for validation in the fine-tune step")
++    finetune.add_argument('-p', '--pretrained', type=str, dest='pretrained',default=None, help="The pretrained model checkpoint file (.ckpt) used for fine-tuning.")
++    finetune.add_argument('-e', '--encoder', type=str, dest='encoder', default=None, help="The encoder for spectra")
++
++
+     #Train arguments
+     train = subparsers.add_parser('train', help='Training Transformer models')
+     #train.add_argument('input', type=str, default=None, help="Name of the spec file for training")
+@@ -54,9 +66,8 @@ def main():
+                         help="Directory to save two Transformer models(./ckpt)")
+     train.add_argument('-t', '--train', type=str, dest='train',default=None, help="Spec file for training")
+     train.add_argument('-v', '--valid', type=str, dest='valid',default=None, help="Spec file for validation")
+-    train.add_argument('-p', '--pretrained', type=str, dest='pretrained',default=None, help="The pretrained model checkpoint file (.ckpt) used for fine-tuning.")
+-    train.add_argument('-n', '--model_N', type=str, dest='model_N',default=None, help="The trained N_model checkpoint file (.ckpt) used for resuming training.")
+-    train.add_argument('-c', '--model_C', type=str, dest='model_C',default=None, help="The trained C_model checkpoint file (.ckpt) used for resuming training.")
++    train.add_argument('-n', '--resume_from_N', type=str, dest='resume_from_N', default=None, help='The trained N_model checkpoint file (.ckpt) used for resuming training.')
++    train.add_argument('-c', '--resume_from_C', type=str, dest='resume_from_C', default=None, help='The trained C_model checkpoint file (.ckpt) used for resuming training.')
+     train.add_argument('-e', '--encoder', type=str, dest='encoder', default=None, help="The encoder for spectra")
+ 
+     #Predict arguments
+@@ -139,23 +150,24 @@ def main():
+         mgf_converter.convert_mgf_to_InstaNovo(args.input)
+         '''
+ 
+-    if(args.command == "pretrain"):
++    elif(args.command == "pretrain"):
+         model.initialize_models(mode='pretrain', encoder=args.encoder, models_dir=args.Transformers, prescan_spec=args.pretrain)
+-        model.pretrain(pretrain_spec=args.pretrain, prevalid_spec=args.prevalid)
++        model.pretrain(pretrain_spec=args.pretrain, prevalid_spec=args.prevalid, resume_from=args.resume_from)
++    elif(args.command == "finetune"):
++        model.initialize_models(mode='finetune', encoder=args.encoder, models_dir=args.Transformers, prescan_spec=args.train, pretrained_ckpt=args.pretrained)
++        model.train(train_spec=args.train, valid_spec=args.valid)
+     elif(args.command == "train"):
+-        #print(args.encoder)
+-        #sys.exit()
+         model.initialize_models(mode='train', encoder=args.encoder, models_dir=args.Transformers, prescan_spec=args.train)
+-        model.train(train_spec=args.train, valid_spec=args.valid, pretrained_ckpt=args.pretrained)
++        model.train(train_spec=args.train, valid_spec=args.valid, resume_from_N=args.resume_from_N, resume_from_C=args.resume_from_C)
+     elif(args.command == "predict"):
+         start=time.time()
+         model.initialize_models(mode='predict', encoder=args.encoder, models_dir=args.Transformers)
+         model.predict(args.input, args.output)
+         end=time.time()
+-        print('Total_time_consumed in prediction:',end=':')
++        print('Total_time_consumed in prediction',end=':')
+         print(end-start)
+     else:
+-        pass
++        raise ValueError(f"Unkown command: {args.command!r}, only support: {supported_commands}")
+ 
+ def read_configs(config_file):
+     with open(config_file, 'r') as f:
+diff --git a/config.json b/config.json
+index 22095a1..4c878ed 100644
+--- a/config.json
++++ b/config.json
+@@ -106,6 +106,7 @@
+ 			"focal_loss_gamma": 5
+ 		},
+ 		"Trainer":{
++			"freeze_encoder": false,
+ 			"accelerator": "auto",
+ 			"devices": "auto",
+ 			"precision": "32-true",
+diff --git a/model/Transformer.py b/model/Transformer.py
+index 8414c66..124def0 100644
+--- a/model/Transformer.py
++++ b/model/Transformer.py
+@@ -33,7 +33,7 @@ def get_positive_int(configs, key, default=None):
+     return int(raw)
+ 
+ class Transformer(pl.LightningModule):
+-    def __init__(self, configs=None, meta=None, pretrain_mode: bool = False, encoder=None, **kwargs: Dict):
++    def __init__(self, configs=None, meta=None, mode=None, encoder=None):
+         super().__init__()
+         self.save_hyperparameters()
+ 
+@@ -42,15 +42,14 @@ class Transformer(pl.LightningModule):
+         self._proton = self._meta.proton
+         self._mass_dict = self._meta.mass_dict
+         self.residues = self._meta.tokens
+-        self._pretrain_mode = pretrain_mode
++        self._mode = mode
+         self._encoder_type = encoder
+         assert self._encoder_type in ('DreaMS', 'Casanovo', 'my'), \
+             f"encoder_type must be 'DreaMS' or 'Casanovo', got {self._encoder_type}"
+         print(f"The encoder type is: {self._encoder_type}")
+-        #sys.exit()
+ 
+         self._utils = UTILS()
+-        #self._utils.parse_var(self._pretrain_mode, 'self._pretrain_mode')
++        print(f'Model mode is: {self._mode}')
+ 
+         Model_configs = self._configs.get('Model',{})
+         Peptide_configs = Model_configs.get('Peptide',{})
+@@ -83,14 +82,6 @@ class Transformer(pl.LightningModule):
+         self.isotope_error_range = tuple(MCTTS_Tree_configs.get('isotope_error_range', (0, 1)))
+ 
+         n_log = self.Trainer_configs.get('n_log', 10)
+-
+-        max_charge = self.Precursor_configs.get('max_charge', 10)
+-        d_model = self.Transformer_configs.get('d_model', 1024)
+-        n_heads = self.Transformer_configs.get('n_heads', 8)
+-        dim_feedforward = self.Transformer_configs.get('dim_feedforward', 1024)
+-        n_layers = self.Transformer_configs.get('n_layers', 9)
+-        dropout = self.Transformer_configs.get('dropout',0.0)
+-
+         train_label_smoothing = self.Trainer_configs.get('train_label_smoothing', 0.01)
+ 
+         self.warmup_iters = None
+@@ -100,17 +91,21 @@ class Transformer(pl.LightningModule):
+         #sys.exit()
+ 
+         # Build the model.
+-        self.encoder = None
++        self.spectrum_encoder = None
+         if (self._encoder_type == 'Casanovo'):
+             from .Casanovo import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
+             self._utils.parse_var(self.current_architecture_configs)
+-            self.encoder = SpectrumEncoder(self.current_architecture_configs)
++            self.spectrum_encoder = SpectrumEncoder(self.current_architecture_configs)
+         elif (self._encoder_type == 'DreaMS'):
+             from .DreaMS import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
+-            self.encoder = SpectrumEncoder(self.DreaMS_configs)
++            self.spectrum_encoder = SpectrumEncoder(self.DreaMS_configs)
+         elif (self._encoder_type == 'my'):
+-            from .my import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
+-            self.encoder = SpectrumEncoder(configs=self.current_architecture_configs, pretrain_mode=self._pretrain_mode)
++            from .my import PrecursorEncoder, SpectrumEncoder, PeakDecoder, PeptideDecoder, PeptideTokenizer, FocalLoss
++            self.precursor_encoder = PrecursorEncoder(configs=self.current_architecture_configs)
++            self.spectrum_encoder = SpectrumEncoder(configs=self.current_architecture_configs)
++            self.peak_decoder = PeakDecoder(configs=self.current_architecture_configs) if(self._mode=='pretrain') else None
++
++
+         self.tokenizer = PeptideTokenizer(
+             residues=self._meta.tokens,
+             replace_isoleucine_and_leucine_with_X=self.replace_isoleucine_and_leucine_with_X,
+@@ -120,20 +115,30 @@ class Transformer(pl.LightningModule):
+ 
+         self.vocab_size = len(self.tokenizer) + 1
+ 
+-
+         #self._utils.parse_var(self.current_architecture_configs)
+         #sys.exit()
+-        #print(dir(self.encoder))
+-        #print("Attributes:", vars(self.encoder))
+-        #print("Methods and props:", [m for m in dir(self.encoder) if not m.startswith('_')])
++        #print(dir(self.spectrum_encoder))
++        #print("Attributes:", vars(self.spectrum_encoder))
++        #print("Methods and props:", [m for m in dir(self.spectrum_encoder) if not m.startswith('_')])
++
++        self.peptide_decoder = PeptideDecoder(
++            configs=self.current_architecture_configs,
++            n_tokens=len(self.tokenizer),
++            padding_int=self.tokenizer.padding_int
++        )
+ 
+-        self.decoder = PeptideDecoder(configs, n_tokens=len(self.tokenizer), padding_int=self.tokenizer.padding_int)
++        # 损失函数
+         ignore_index = 0
+         self.celoss = torch.nn.CrossEntropyLoss(
+-            ignore_index=ignore_index, label_smoothing=train_label_smoothing
++            ignore_index=ignore_index,
++            label_smoothing=train_label_smoothing
+         )
+         self.val_celoss = torch.nn.CrossEntropyLoss(ignore_index=ignore_index)
+-        # Optimizer settings.
++
++        self.mz_masking_loss = FocalLoss(
++            gamma=self.current_architecture_configs.get('focal_loss_gamma', 5),
++            return_softmax_out=True,
++        )
+ 
+         self.stop_token = self.tokenizer.stop_int
+ 
+@@ -158,14 +163,14 @@ class Transformer(pl.LightningModule):
+         self.num_gpus = self.trainer.num_devices
+ 
+         # ===== 1. 参数可训练性配置 =====
+-        if self._pretrain_mode:
+-            for param in self.decoder.parameters():
++        if self._mode=='pretrain':
++            for param in self.peptide_decoder.parameters():
+                 param.requires_grad = False
+             logger.info("Pretrain mode: Encoder trainable (masked autoencoding)")
+         else:
+-            freeze_encoder = False
++            freeze_encoder = self.Trainer_configs.get('freeze_encoder', False)
+             if freeze_encoder:
+-                for param in self.encoder.parameters():
++                for param in self.spectrum_encoder.parameters():
+                     param.requires_grad = False
+                 logger.info("Finetune mode: Encoder frozen")
+             else:
+@@ -173,10 +178,11 @@ class Transformer(pl.LightningModule):
+ 
+     def configure_optimizers(self):
+         # 创建优化器
+-        if self._pretrain_mode:
++        if self._mode=='pretrain':
+             optimizer = torch.optim.Adam(
+-                #list(self.encoder.parameters()) + list(self.loss_balancer.parameters()),
+-                list(self.encoder.parameters()),
++                list(self.spectrum_encoder.parameters())
++                + list(self.precursor_encoder.parameters())
++                + list(self.peak_decoder.parameters()),
+                 lr=self.Pretrain_configs.get('learning_rate', 3e-4),
+                 weight_decay=self.Pretrain_configs.get('weight_decay', 1e-5)
+             )
+@@ -236,17 +242,19 @@ class Transformer(pl.LightningModule):
+             """监督学习前向传播"""
+             _, _, peptides, _, _, _, _ = batch
+             spectra, precursors, tokens, charges, precursors_mass, precursors_charge, precursors_mz = self._process_batch(batch, datatype='labeled')
+-            memories, mem_masks, _ = self.encoder(spectra, precursors_mass, precursors_charge, precursors_mz)
++            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
++            memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
+             return memories, mem_masks, precursors, peptides
+ 
+         def pretrain_forward():
+             """预训练前向传播"""
+-            spectra, charges = self._process_batch(batch, datatype='unlabeled')
+-            spectrum_embedding, peak_embeddings, _ = self.encoder(spectra, charges)
+-            return spectrum_embedding, peak_embeddings
++            spectra, precursors_mass, precursors_charge, precursors_mz = self._process_batch(batch, datatype='unlabeled')
++            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
++            memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
++            return memories, mem_masks
+ 
+         """根据模式选择前向传播"""
+-        if self._pretrain_mode:
++        if self._mode=='pretrain':
+             return pretrain_forward()
+         else:
+             return supervised_forward()
+@@ -339,28 +347,26 @@ class Transformer(pl.LightningModule):
+         masked_spectra, mask = self.generate_mask(spectra, mode=mask_mode)
+ 
+         if (self._encoder_type == 'Casanovo'):
+-            memories, _, _ = self.encoder(masked_spectra, precursors_charge)
++            memories, _, _ = self.spectrum_encoder(masked_spectra, precursors_charge)
+         elif (self._encoder_type == 'DreaMS'):
+             pass
+         elif (self._encoder_type == 'my'):
+-            memories, mem_masks, _ = self.encoder(masked_spectra, precursors_mass, precursors_charge, precursors_mz)
++            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
++            memories, mem_masks, _ = self.spectrum_encoder(masked_spectra, spectrum_cond)
+ 
+         masked_embs = memories[mask]
+         real = spectra[mask]
+ 
+-        pred_mz = self.encoder.peak_decoder(masked_embs)
+-        real_mz = self.encoder.peak_decoder.to_hot(real[..., [0]])
++        pred_mz = self.peak_decoder(masked_embs)
++        real_mz = self.peak_decoder.to_hot(real[..., [0]])
+ 
+-        # 使用交叉熵（或自定义的 mz_masking_loss，但应保持一致）
+-        #mz_loss = F.cross_entropy(pred_mz, real_mz, reduction='none')  # 或 self.encoder.mz_masking_loss(...)
+-        mz_loss, _ = self.encoder.mz_masking_loss(pred_mz, real_mz)
++        mz_loss, _ = self.mz_masking_loss(pred_mz, real_mz)
+ 
+         n_valid = mask.sum().clamp(min=1)
+         if mask.sum() == 0:
+             self.print(f"⚠️ {mode}: mask.sum() == 0, loss=0 被跳过")
+         loss = mz_loss.sum() / n_valid
+ 
+-
+         self.log(
+             f"{mode}_mz_loss",
+                 loss.detach(),
+@@ -392,18 +398,25 @@ class Transformer(pl.LightningModule):
+         current_batch_size = spectra.shape[0]
+ 
+         if (self._encoder_type == 'Casanovo'):
+-            memories, mem_masks, _ = self.encoder(spectra, precursors_charge)
++            memories, mem_masks, _ = self.spectrum_encoder(spectra, precursors_charge)
+         elif (self._encoder_type == 'DreaMS'):
+             pass
+         elif (self._encoder_type == 'my'):
+-            memories, mem_masks, _ = self.encoder(spectra, precursors_mass, precursors_charge, precursors_mz)
++            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
++            memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
+ 
+-        scores = self.decoder(
++        #self._utils.parse_var(cond_embed)
++        #self._utils.parse_var(precursors)
++
++        global_token = self.precursor_encoder.forward_peptide(precursors_mass, precursors_charge)
++        scores = self.peptide_decoder(
+             tokens=tokens,
+             memory=memories,
+             memory_key_padding_mask=mem_masks,
+-            precursors=precursors,
++            global_token=global_token
+         )
++        #self._utils.parse_var(scores)
++        #sys.exit()
+ 
+         #pred, truth = self._forward_step(batch)
+         pred = scores
+@@ -445,7 +458,7 @@ class Transformer(pl.LightningModule):
+         """
+         统一的训练步骤，根据模式自动选择
+         """
+-        if self._pretrain_mode:
++        if self._mode=='pretrain':
+             return self._pretraining_step(batch, mode="pretrain")
+         else:
+             return self._supervised_step(batch, mode="train")
+@@ -454,7 +467,7 @@ class Transformer(pl.LightningModule):
+         """
+         统一的验证步骤
+         """
+-        if self._pretrain_mode:
++        if self._mode=='pretrain':
+             return self._pretraining_step(batch, mode="pretrain_val")
+         else:
+             return self._supervised_step(batch, mode="valid")
+@@ -462,7 +475,14 @@ class Transformer(pl.LightningModule):
+     # ==================== 回调方法 ====================
+     def on_train_epoch_end(self) -> None:
+         """记录训练损失"""
+-        if not self._pretrain_mode:
++        if self._mode=='pretrain':
++            # 预训练模式的日志
++            if "pretrain_mz_loss" in self.trainer.callback_metrics:
++                pretrain_loss = self.trainer.callback_metrics["pretrain_mz_loss"].detach().item()
++                metrics = {"step": self.trainer.global_step, "pretrain": pretrain_loss}
++                self._history.append(metrics)
++                self._log_history()
++        else:
+             if "train_CELoss" in self.trainer.callback_metrics:
+                 train_loss = self.trainer.callback_metrics["train_CELoss"].detach().item()
+             else:
+@@ -470,31 +490,24 @@ class Transformer(pl.LightningModule):
+             metrics = {"step": self.trainer.global_step, "train": train_loss}
+             self._history.append(metrics)
+             self._log_history()
+-        else:
+-            # 预训练模式的日志
+-            if "pretrain_mz_loss" in self.trainer.callback_metrics:
+-                pretrain_loss = self.trainer.callback_metrics["pretrain_mz_loss"].detach().item()
+-                metrics = {"step": self.trainer.global_step, "pretrain": pretrain_loss}
+-                self._history.append(metrics)
+-                self._log_history()
+ 
+     def on_validation_epoch_end(self) -> None:
+         """记录验证指标"""
+         callback_metrics = self.trainer.callback_metrics
+ 
+-        if not self._pretrain_mode:
+-            if "valid_CELoss" in callback_metrics:
++        if self._mode=='pretrain':
++            if "pretrain_val_mz_loss" in callback_metrics:
+                 metrics = {
+                     "step": self.trainer.global_step,
+-                    "valid": callback_metrics["valid_CELoss"].detach().item(),
++                    "valid_pretrain": callback_metrics["pretrain_val_mz_loss"].detach().item(),
+                 }
+                 self._history.append(metrics)
+                 self._log_history()
+         else:
+-            if "pretrain_val_mz_loss" in callback_metrics:
++            if "valid_CELoss" in callback_metrics:
+                 metrics = {
+                     "step": self.trainer.global_step,
+-                    "valid_pretrain": callback_metrics["pretrain_val_mz_loss"].detach().item(),
++                    "valid": callback_metrics["valid_CELoss"].detach().item(),
+                 }
+                 self._history.append(metrics)
+                 self._log_history()
+@@ -522,27 +535,28 @@ class Transformer(pl.LightningModule):
+         if len(self._history) == 0:
+             return
+         if len(self._history) == 1:
+-            if not self._pretrain_mode:
+-                header = "Step\tTrain loss\tValid loss\t"
+-            else:
++            if self._mode=='pretrain':
+                 header = "Step\tPretrain loss\t"
++            else:
++                header = "Step\tTrain loss\tValid loss\t"
+             logger.info(header)
+ 
+         metrics = self._history[-1]
+         if metrics["step"] % self.n_log == 0:
+-            if not self._pretrain_mode:
+-                msg = "%i\t%.6f\t%.6f"
++            if self._mode=='pretrain':
++                msg = "%i\t%.6f"
+                 vals = [
+                     metrics["step"],
+-                    metrics.get("train", np.nan),
+-                    metrics.get("valid", np.nan),
++                    metrics.get("pretrain", np.nan),
+                 ]
+             else:
+-                msg = "%i\t%.6f"
++                msg = "%i\t%.6f\t%.6f"
+                 vals = [
+                     metrics["step"],
+-                    metrics.get("pretrain", np.nan),
++                    metrics.get("train", np.nan),
++                    metrics.get("valid", np.nan),
+                 ]
++
+             logger.info(msg, *vals)
+ 
+ class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
+diff --git a/model/model.py b/model/model.py
+index 4165c43..0766030 100755
+--- a/model/model.py
++++ b/model/model.py
+@@ -2,11 +2,14 @@
+ import os
+ import sys
+ import glob
++import warnings
+ 
+ import time
+ from datetime import datetime
+ 
+ import numpy as np
++from ase.io.espresso_namelist import keys
++
+ np.set_printoptions(suppress=True)
+ 
+ from typing import Union
+@@ -219,41 +222,6 @@ class MODEL:
+ 
+         self.isotope_error_range = self._configs['MCTTS']['Tree']['isotope_error_range']
+ 
+-    def spec_collate_oldCasanovo(self, item):
+-        #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' started '+ '+'*100)
+-        spectra = []
+-        peptides = []
+-        total_mass = []
+-        charge = []
+-        precursors = []
+-
+-        for i in item:
+-            #spectra.append(torch.tensor(i[0]))
+-            s=torch.tensor(i[0])
+-
+-            int_array = torch.sqrt(s[:,1])
+-            int_array /= torch.linalg.norm(int_array)
+-            s[:,1] = int_array
+-
+-            spectra.append(s)
+-
+-            peptides.append(i[1])
+-            total_mass.append(i[2])
+-            charge.append(i[3])
+-
+-            #calc_mass = (calc_mass / charge) + self._proton
+-            mz = (i[2][0] / i[3][0]) + self._proton
+-
+-            precursors.append([i[2][0], i[3][0], mz])
+-
+-        spectra = torch.nn.utils.rnn.pad_sequence(spectra, batch_first=True)
+-        precursors = torch.tensor(precursors)
+-
+-        batch = [spectra, precursors, peptides]
+-
+-        #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' ended '+ '+'*100)
+-        return(batch)
+-
+     def spec_collate(self, item):
+         #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' started '+ '+'*100)
+         spectra = []
+@@ -351,12 +319,20 @@ class MODEL:
+             os.remove(best_link)
+         os.symlink(os.path.basename(best_src), best_link)
+ 
+-    def pretrain(self, pretrain_spec=None, prevalid_spec=None):
++    def pretrain(self, pretrain_spec=None, prevalid_spec=None, resume_from=None):
+         #Training self.Transformer_N
+         print('pretrain_spec',end=':')
+         print(pretrain_spec)
+         print('prevalid_spec',end=':')
+         print(prevalid_spec)
++
++        #resume_from = self.resolve_checkpoint_path(resume_from, name="resume_from", allow_none=True)
++
++        if resume_from is None:
++            print("Pretraining started from scratch.")
++        else:
++            print(f"Resuming pretraining from {resume_from}.")
++
+         pretrain_spec_set = HDF(pretrain_spec)
+         train_spec_set_loader = torch.utils.data.DataLoader(
+             pretrain_spec_set,
+@@ -376,40 +352,24 @@ class MODEL:
+                 collate_fn=self.spec_collate
+             )
+ 
+-        self.pretrainer.fit(self.Transformer_encoder, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
++        self.pretrainer.fit(
++            self.Transformer_encoder,
++            train_dataloaders=train_spec_set_loader,
++            val_dataloaders=valid_spec_set_loader,
++            ckpt_path=resume_from,
++        )
+         self._create_best_symlink(self.pretrainer)
+ 
+-    def train(self, train_spec=None, valid_spec=None, pretrained_ckpt=None, model_N=None, model_C=None):
+-        if pretrained_ckpt:
+-            print(f"Loading pretrained weights from {pretrained_ckpt}")
+-            # 加载检查点
+-            checkpoint = torch.load(pretrained_ckpt, map_location='cpu', weights_only=False)
+-            state_dict = checkpoint.get('state_dict', checkpoint)
+-            keys_N = set(self.Transformer_N.state_dict().keys())
+-            keys_C = set(self.Transformer_C.state_dict().keys())
+-            # 检查是否完全相同
+-            if keys_N == keys_C:
+-                print("✅ Keys are identical! Models have the same structure.")
+-            else:
+-                raise ValueError('❌ Keys are different!')
+-            # 获取模型当前状态字典
+-            model_state_dict = self.Transformer_N.state_dict()
+-
+-            # 过滤形状匹配的键
+-            filtered_state_dict = {}
+-            for key, value in state_dict.items():
+-                if key in model_state_dict and value.shape == model_state_dict[key].shape:
+-                    filtered_state_dict[key] = value
+-                else:
+-                    print(f"Skipping {key}: shape mismatch or not found")
+-
+-            # 加载到两个模型
+-            self.Transformer_N.load_state_dict(filtered_state_dict, strict=False)
+-            self.Transformer_C.load_state_dict(filtered_state_dict, strict=False)
+-
+-            print(f"✅ Loaded {len(filtered_state_dict)}/{len(model_state_dict)} parameters to both Transformer_N and Transformer_C")
++    def train(self, train_spec=None, valid_spec=None, resume_from_N=None, resume_from_C=None):
++        #resume_from_N = self.resolve_checkpoint_path(resume_from_N, name="resume_from_N", allow_none=True)
++        #resume_from_C = self.resolve_checkpoint_path(resume_from_C, name="resume_from_C", allow_none=True)
+ 
+         #Training self.Transformer_N
++        if resume_from_N is None:
++            print("Training N started from scratch.")
++        else:
++            print(f"Resuming training N from {resume_from_N}.")
++
+         train_spec_set = HDF(train_spec)
+         train_spec_set_loader = torch.utils.data.DataLoader(
+             train_spec_set,
+@@ -427,10 +387,20 @@ class MODEL:
+                 num_workers=self.Trainer_configs.get('num_workers'),
+                 collate_fn=self.spec_collate
+             )
+-        self.trainer_N.fit(self.Transformer_N, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
++        self.trainer_N.fit(
++            self.Transformer_N,
++            train_dataloaders=train_spec_set_loader,
++            val_dataloaders=valid_spec_set_loader,
++            ckpt_path=resume_from_N,
++        )
+         self._create_best_symlink(self.trainer_N)
+ 
+         #Training self.Transformer_C
++        if resume_from_C is None:
++            print("Training C started from scratch.")
++        else:
++            print(f"Resuming training C from {resume_from_C}.")
++
+         train_spec_set = HDF(train_spec, reverse = True)
+         train_spec_set_loader = torch.utils.data.DataLoader(
+             train_spec_set,
+@@ -448,7 +418,12 @@ class MODEL:
+                 num_workers=self.Trainer_configs.get('num_workers'),
+                 collate_fn=self.spec_collate
+             )
+-        self.trainer_C.fit(self.Transformer_C, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
++        self.trainer_C.fit(
++            self.Transformer_C,
++            train_dataloaders=train_spec_set_loader,
++            val_dataloaders=valid_spec_set_loader,
++            ckpt_path=resume_from_C,
++        )
+         self._create_best_symlink(self.trainer_C)
+ 
+ 
+@@ -511,53 +486,55 @@ class MODEL:
+         print("推理完成！")
+ 
+     def configure_callbacks(self, mode:str =None, model_dir:str =None):
+-        assert mode in ('pretrain', 'train'), f"unknown mode: {mode!r}"
+         checkpoints_dir = os.path.join(model_dir, 'checkpoints')
+ 
+         if(mode=='pretrain'):
+-            # 回调1：专职保存“最佳”模型（top-k），不再管理 last
++            # 回调1：专职保存“最佳”模型
+             best_cb = ModelCheckpoint(
+                 dirpath=checkpoints_dir,
+-                filename='pretrained-encoder-best-{epoch:02d}-{pretrain_val_mz_loss:.4f}',
++                filename=self.current_datetime + '-pretrained-encoder-best-{epoch:02d}-{pretrain_val_mz_loss:.4f}',  # 加 'best-' 前缀区分
+                 every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
+                 monitor="pretrain_val_mz_loss",
+                 mode="min",
+-                save_top_k=self.Pretrain_configs.get('save_top_k', 1),
+-                save_last=False,  # 关键：不在此回调中管理 last
++                save_top_k=1,
++                save_last=False,  # 最佳模型回调不管理 last.ckpt
+                 enable_version_counter=False,
+             )
+-
+-            # 回调2：专职保存“最新”状态（last.ckpt）
++            # 回调2：专职保存“最新”状态 (last.ckpt)
+             last_cb = ModelCheckpoint(
+                 dirpath=checkpoints_dir,
+-                save_top_k=0,  # 关键：不参与 top-k 竞争，让 save_last 恢复持续更新
+-                save_last=True,
++                filename=self.current_datetime + '-pretrained-encoder-last-{epoch:02d}-{pretrain_val_mz_loss:.4f}',  # 加 'last-' 前缀区分
+                 every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
++                save_top_k=1,  # 关键：设为1，保存每个epoch的最新状态
++                monitor=None,  # monitor=None 时，save_top_k=1 的行为是保存最后一个epoch
++                save_last='link',  # 创建 last.ckpt 符号链接指向刚刚保存的动态文件
+                 enable_version_counter=False,
+             )
+-        elif(mode=='train'):
++        elif(mode=='train' or mode=='finetune'):
+             # 回调1：专职保存“最佳”模型（top-k）
+             best_cb = ModelCheckpoint(
+                 dirpath=checkpoints_dir,
+-                filename=self.current_datetime + "-{epoch:02d}-{step}-{valid_CELoss:.3f}",
++                filename=self.current_datetime + "-best-{epoch:02d}-{step}-{valid_CELoss:.4f}",  # 加 best- 前缀
+                 every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
+                 monitor="valid_CELoss",
+                 mode="min",
+-                save_top_k=self.Trainer_configs.get('save_top_k', 1),
++                save_top_k=1,
+                 save_last=False,  # 关键：不在此回调中管理 last
+                 enable_version_counter=False,
+             )
+-
+             # 回调2：专职保存“最新”状态（last.ckpt）
+             last_cb = ModelCheckpoint(
+                 dirpath=checkpoints_dir,
+-                save_top_k=0,  # 关键：不参与 top-k，让 save_last 持续更新
+-                save_last=True,
++                filename=self.current_datetime + "-last-{epoch:02d}-{step}-{valid_CELoss:.4f}",  # 加 last- 前缀，与 best 区分
++                save_top_k=1,  # 只保留最新的一个动态命名文件
++                monitor=None,  # monitor=None 时，save_top_k=1 保存“最后一个 epoch”的状态
++                save_last='link',  # 关键：创建 last.ckpt 符号链接指向该文件
+                 every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
+                 enable_version_counter=False,
+             )
++        else:
++            raise ValueError(f"Unknown mode: {mode!r}")
+ 
+-        self.best_cb = best_cb
+         callbacks = [best_cb, last_cb]
+ 
+         return(callbacks)
+@@ -616,6 +593,19 @@ class MODEL:
+                 strategy=self._get_strategy(),
+                 logger=loggers if loggers else False,
+             )
++        elif mode == 'finetune':
++            additional_cfg = dict(
++                max_epochs=self.Trainer_configs.get('max_epochs'),
++                num_sanity_val_steps=self.Trainer_configs.get('num_sanity_val_steps'),
++                accumulate_grad_batches=self.Trainer_configs.get('accumulate_grad_batches'),
++                gradient_clip_val=self.Trainer_configs.get('gradient_clip_val'),
++                gradient_clip_algorithm=self.Trainer_configs.get('gradient_clip_algorithm'),
++                callbacks=callbacks,
++                check_val_every_n_epoch=self.Trainer_configs.get('check_val_every_n_epoch', 1),
++                enable_checkpointing=True,
++                logger=loggers if loggers else False,  # 使用创建好的 loggers
++                strategy=self._get_strategy(),
++            )
+         elif mode == 'train':
+             additional_cfg = dict(
+                 max_epochs=self.Trainer_configs.get('max_epochs'),
+@@ -637,7 +627,7 @@ class MODEL:
+                 strategy="auto"
+             )
+         else:
+-            raise ValueError('The mode must be pretrain, train, or predict!')
++            raise ValueError('The mode must be pretrain, finetune, train, or predict!')
+ 
+         # ===== 6. 合并配置 =====
+         trainer_cfg.update(additional_cfg)
+@@ -646,7 +636,7 @@ class MODEL:
+         trainer = pl.Trainer(**trainer_cfg)
+         return trainer
+ 
+-    def initialize_models(self, mode=None, encoder=None, models_dir=None, prescan_spec=None) -> None:
++    def initialize_models(self, mode=None, encoder=None, models_dir=None, prescan_spec=None, pretrained_ckpt=None) -> None:
+ 
+         def prescan(data_loader):
+             if data_loader is None:
+@@ -691,6 +681,17 @@ class MODEL:
+             self.pretrainer = self.initialize_trainer(mode=mode, model_dir=model_dir_encoder)
+             self.Transformer_encoder = self.initialize_one_model(mode=mode, encoder=encoder, model_dir=model_dir_encoder)
+             self.train_batch_size, self.valid_batch_size, self.test_batch_size =self.Transformer_encoder.train_sizes
++        elif(mode=='finetune'):
++            model_dir_N = os.path.join(models_dir, 'ckpt_N')
++            model_dir_C = os.path.join(models_dir, 'ckpt_C')
++            self.trainer_N = self.initialize_trainer(mode=mode, model_dir=model_dir_N)
++            self.trainer_C = self.initialize_trainer(mode=mode, model_dir=model_dir_C)
++
++            self.Transformer_N = self.initialize_one_model(mode=mode, encoder=encoder, ckpt_path=pretrained_ckpt)
++            self.Transformer_C = self.initialize_one_model(mode=mode, encoder=encoder, ckpt_path=pretrained_ckpt)
++
++            self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
++
+         elif(mode=='train' or mode=='predict'):
+             model_dir_N = os.path.join(models_dir, 'ckpt_N')
+             model_dir_C = os.path.join(models_dir, 'ckpt_C')
+@@ -706,10 +707,10 @@ class MODEL:
+             self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
+             #print(self.train_batch_size, self.valid_batch_size, self.test_batch_size)
+ 
+-        if (prescan_spec is not None):
++        if prescan_spec is not None:
+             prescan_batch_size=self.train_batch_size
+             prescan_num_workers=self.Trainer_configs.get('num_workers')
+-            if(mode=='pretrain'):
++            if mode=='pretrain':
+                 prescan_batch_size=self.Pretrain_configs.get('pretrain_batch_size')
+                 prescan_num_workers=self.Pretrain_configs.get('num_workers')
+ 
+@@ -725,53 +726,99 @@ class MODEL:
+             prescan(prescan_spec_set_loader)
+             del prescan_spec_set, prescan_spec_set_loader
+ 
+-    def initialize_one_model(self, mode=None, encoder=None, model_dir=None) -> None:
+-        model_params = dict(configs=self._configs, meta=self._meta)
+-        loaded_model_params = dict(configs=self._configs, meta=self._meta)
+-
+-        loaded_model=None
+-        if mode== 'pretrain':
+-            loaded_model = Transformer(pretrain_mode=True, encoder=encoder, **model_params)
+-        if mode== 'train':
+-            loaded_model = Transformer(encoder=encoder, **model_params)
+-        elif mode== 'predict':
+-            #ckpt_file = os.path.join(model_dir, 'checkpoints', 'best.ckpt')
+-            ckpt_files = glob.glob(os.path.join(model_dir, 'checkpoints', 'best*.ckpt'))
+-            ckpt_file = ckpt_files[0] if ckpt_files else None
+-            print('The .ckpt file loaded: '+ckpt_file)
+-            if(not os.path.exists(ckpt_file)):
+-                raise ValueError('Please check the directory of Transormer models!')
+-            #self._utils.parse_var(device)
+-            device='cpu'
++    def _resolve_ckpt_path(self, mode, model_dir, ckpt_path, default_name):
++        """显式 ckpt_path 优先，否则用 model_dir/checkpoints/{default_name}。"""
++        if ckpt_path is None:
++            if model_dir is None:
++                raise ValueError(f"[{mode}] need ckpt_path or model_dir")
++            ckpt_path = os.path.join(model_dir, 'checkpoints', default_name)
++
++        ckpt_path = os.path.abspath(os.path.expanduser(str(ckpt_path)))
++        if not os.path.isfile(ckpt_path):
++            raise FileNotFoundError(f"[{mode}] checkpoint not found: {ckpt_path}")
++        print(f"[{mode}] loading checkpoint: {ckpt_path}")
++
++        return ckpt_path
++
++    def _load_ckpt(self, mode, ckpt_path):
++        """读取 ckpt，做 configs 一致性 warn，返回 (ckpt_hparams, state_dict)。"""
++        ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
++        ckpt_hparams = ckpt.get('hyper_parameters', {})
++        state_dict = ckpt['state_dict']
++        del ckpt
++
++        ckpt_cfgs = ckpt_hparams.get('configs')
++        if ckpt_cfgs is not None and ckpt_cfgs != self._configs:
++            logger.warning(
++                f"[{mode}] configs mismatch between checkpoint and current config; "
++                f"rebuild with current configs, load weights from checkpoint."
++            )
++        return ckpt_hparams, state_dict
++
++    def initialize_one_model(self, mode=None, encoder=None, model_dir=None, ckpt_path=None) -> None:
++        hparams = dict(configs=self._configs, meta=self._meta)
++
++        init_model = None
++        if mode == 'pretrain':
++            init_model = Transformer(mode=mode, encoder=encoder, **hparams)
++
++        elif mode == 'train':
++            init_model = Transformer(mode=mode, encoder=encoder, **hparams)
++
++        elif mode == 'finetune':
++            ckpt_path = self._resolve_ckpt_path(mode, model_dir, ckpt_path, 'last.ckpt')
++            _, state_dict = self._load_ckpt(mode, ckpt_path)
++
++            # 排除 pretrain 专用的 peak_decoder
++            filtered = {
++                k: v for k, v in state_dict.items()
++                if not (k.startswith('peak_decoder.') or '.peak_decoder.' in k)
++            }
++
++            init_model = Transformer(
++                mode=mode,
++                configs=self._configs,
++                meta=self._meta,
++                encoder=encoder,
++            )
++            missing, unexpected = init_model.load_state_dict(filtered, strict=False)
++            logger.info(
++                f"[finetune] loaded {len(filtered)} tensors from {ckpt_path}; "
++                f"missing={len(missing)}, unexpected={len(unexpected)}"
++            )
++            if unexpected:
++                logger.warning(f"[finetune] unexpected: {unexpected[:5]}")
++            encoder_missing = [
++                k for k in missing
++                if k.startswith(('spectrum_encoder.', 'precursor_encoder.'))
++            ]
++            if encoder_missing:
++                logger.warning(f"[finetune] encoder keys missing: {encoder_missing[:5]}")
++
++        elif mode == 'predict':
++            ckpt_path = self._resolve_ckpt_path(mode, model_dir, ckpt_path, 'best.ckpt')
++            ckpt_hparams, state_dict = self._load_ckpt(mode, ckpt_path)
++
++            # predict 的 mode 由 ckpt 决定
++            ckpt_mode = ckpt_hparams.get('mode', mode)
++
++            init_model = Transformer(
++                mode=ckpt_mode,
++                configs=self._configs,
++                meta=self._meta,
++                encoder=encoder,
++            )
+             try:
+-                loaded_model = Transformer.load_from_checkpoint(
+-                    ckpt_file, map_location=device, **loaded_model_params
+-                )
++                init_model.load_state_dict(state_dict, strict=True)
++            except RuntimeError as e:
++                raise RuntimeError(f"[predict] failed to load {ckpt_path}: {e}") from e
+ 
+-                architecture_params = set(model_params.keys()) - set(
+-                    loaded_model_params.keys()
+-                )
+-                for param in architecture_params:
+-                    if model_params[param] != loaded_model.hparams[param]:
+-                        warnings.warn(
+-                            f"Mismatching {param} parameter in "
+-                            f"model checkpoint ({loaded_model.hparams[param]}) "
+-                            f"vs config file ({model_params[param]}); "
+-                            "using the checkpoint."
+-                        )
+-            except RuntimeError:
+-                try:
+-                    loaded_model = Transformer.load_from_checkpoint(
+-                        ckpt_file,
+-                        map_location=device,
+-                        **model_params,
+-                    )
+-                except RuntimeError:
+-                    raise RuntimeError(
+-                        "Weights file incompatible with the current version of PepGo."
+-                    )
+-
+-        return loaded_model
++            logger.info(f"[predict] loaded checkpoint (ckpt_mode={ckpt_mode})")
++
++        else:
++            raise ValueError(f"The mode must be one of pretrain/train/finetune/predict, got {mode!r}")
++
++        return init_model
+ 
+     def _get_strategy(self) -> Union[str, DDPStrategy]:
+         """Get the strategy for the Trainer.
+diff --git a/model/my.py b/model/my.py
+index 77a188b..5b46179 100644
+--- a/model/my.py
++++ b/model/my.py
+@@ -173,97 +173,206 @@ class FeedForward(nn.Module):
+ class PrecursorEncoder(nn.Module):
+     """
+     唯一的 precursor 编码入口
+-    Shared conditioning encoder
++    Shared conditioning encoder（shared bottom + task-specific heads）
++
++    架构：
++        precursor (mass, charge)
++              │
++              ▼
++        ┌─────────────────────────────────────────┐
++        │  shared bottom（两个下游任务共享参数）    │
++        │  mass_proj → mass_norm                  │
++        │  charge_encoder → charge_norm           │
++        │  → h_base: (b, 2d)                      │
++        └─────────────────────────────────────────┘
++              │
++       ┌──────┴──────┐
++       ▼             ▼
++  spectrum_head   peptide_head
++  (AdaLN 调制)    (Decoder global token)
++
++    ============================================================================
++    设计依据与文献
++    ============================================================================
++    核心动机：precursor（mass, charge）是谱图峰与肽段序列的共同物理上游。
++    若两个下游任务各自独立编码 precursor，等于让同一份物理信息在两个表示
++    空间里被重新发现——信息上冗余，优化上可能得到彼此不一致的 precursor
++    表示。Shared bottom 让 precursor 只被编码一次，两个下游从同一 `h_base`
++    出发，再各自特化。
++
++    1. Shared-Bottom / Hard Parameter Sharing 的原始出处
++       - Rich Caruana, "Multitask Learning",
++         Machine Learning, 28(1): 41-75, 1997.
++         核心主张：多个任务并行学习并共享底层表示，一个任务学到的内容
++         可以帮助其他任务学得更好。本文是"共享底层 + 任务特定头"结构的
++         原始来源，也是本实现的直接依据。
++
++    2. "Hard Parameter Sharing" 这一术语的系统归纳
++       - Sebastian Ruder, "An Overview of Multi-Task Learning in Deep
++         Neural Networks", arXiv:1706.05137, 2017.
++         将"共享底层隐藏层 + 各任务独立输出头"归纳为 hard parameter
++         sharing，并讨论了其过拟合风险低但易受任务冲突影响的两面性。
++
++    3. Shared-Bottom 的已知缺陷：任务冲突 / 跷跷板现象
++       - Jiaqi Ma et al., "Modeling Task Relationships in Multi-task
++         Learning with Multi-gate Mixture-of-Experts",
++         KDD 2018.
++         指出单一 shared bottom 在任务相关性弱时会被强任务主导。
++       - Hongyan Tang et al., "Progressive Layered Extraction (PLE):
++         A Novel Multi-Task Learning (MTL) Model for Personalized
++         Recommendations", RecSys 2020 (Best Long Paper).
++         显式分离共享组件与任务特定组件以缓解跷跷板现象。
++       对本实现的含义：mz 重建 loss（12000 类）与 peptide CE（~30 类）
++       梯度尺度差异大，shared bottom 会被 mz loss 主导。实践上应在监督
++       阶段冻结 shared bottom，只训练 peptide_head（见下方 forward_peptide
++       的注释）。
++
++    4. 生物信息学中的同构应用
++       - "Multi-task bioassay pre-training for protein-ligand binding affinity prediction",
++         Briefings in Bioinformatics, 2024.
++         采用 shared-bottom（hard parameter sharing）：所有任务共享同一底层编码器，上层保留多个任务特定预测头。
++         与本场景同构——共享的 precursor 底层 → AdaLN 调制 / global token 两个下游。
++     ============================================================================
+     """
+-    def __init__(self, configs):
++
++    def __init__(self, configs=None):
+         super().__init__()
+         self._utils = UTILS()
+-        # precursor mass 用 DreaMS 的 FourierFeatures 编码
+-        # 注意：num_freqs 和峰保持一致是为了代码对称；
+-        # 从信息量角度，前体用 512 也够，但保持一致更易维护。
+ 
+         self.d_model = configs.get('d_model', 512)
+         self.max_charge = configs.get('max_charge', 10)
+ 
+-        self.strategy = configs.get('fourier_strategy','voronov_power')  # 和峰一致
++        self.strategy = configs.get('fourier_strategy', 'voronov_power')
+         self.precursor_mass_fourier_num_freqs = configs.get('precursor_mass_fourier_num_freqs', 128)
+         self.precursor_mass_fourier_power = configs.get('precursor_mass_fourier_power', 0.5)
+         self.fourier_trainable = configs.get('fourier_trainable', False)
+-        self.funcs = 'both'  # 和峰一致
++        self.funcs = 'both'
+ 
+         self.precursor_min_mass = configs.get('precursor_min_mass', 0.1)
+         self.precursor_max_mass = configs.get('precursor_max_mass', 6000.0)
+ 
+         self.precursor_mass_fourier = FourierFeatures(
+-            strategy=self.strategy,  # 和峰一致
+-            x_min=self.precursor_min_mass,  # 分辨率：能分辨 0.1 Da 的差异
+-            x_max=self.precursor_max_mass,  # 覆盖范围：最大母离子质量
++            strategy=self.strategy,
++            x_min=self.precursor_min_mass,
++            x_max=self.precursor_max_mass,
+             num_freqs=self.precursor_mass_fourier_num_freqs,
+-            fourier_power=self.precursor_mass_fourier_power, # 对数均匀，粗粒度条件
++            fourier_power=self.precursor_mass_fourier_power,
+             trainable=self.fourier_trainable,
+-            funcs=self.funcs  # 和峰一致
++            funcs=self.funcs
+         )
+-        #print(self.precursor_mass_fourier)
+-        #sys.exit()
+-        # ---- mass 编码：Fourier + 归一化原始值 ----
++
++        # ==================== shared bottom ====================
++        # 两个下游任务共享这部分参数：precursor 信息只在这里被编码一次。
++        #
++        # 这是 Caruana (1997) "Multitask Learning" 的 hard parameter sharing
++        # 结构（术语见 Ruder 2017, arXiv:1706.05137）：多个任务共享底层隐藏
++        # 层，上层各自特化。
++        #
++        # 注意：mz loss（12000 类）与 peptide loss（~30 类）梯度尺度差异大，
++        # shared bottom 会被 mz loss 主导（MMoE, KDD 2018; PLE, RecSys 2020
++        # 讨论的任务冲突/跷跷板现象）。监督阶段建议冻结此部分，只训
++        # peptide_head，详见 forward_peptide 的注释。
+         self.mass_proj = torch.nn.Linear(self.precursor_mass_fourier.num_features(), self.d_model)
+         self.mass_norm = torch.nn.LayerNorm(self.d_model)
+-
+-        # ---- charge 编码：Embedding（含「电荷未知」(即charge=0) 的情况）→ LN ----
+         self.charge_encoder = torch.nn.Embedding(self.max_charge + 1, self.d_model)
+         self.charge_norm = torch.nn.LayerNorm(self.d_model)
+ 
+-        # ---------- 融合 ----------
+-        self.cond_fuse = torch.nn.Sequential(
++        # ==================== task-specific heads ====================
++        # spectrum_head：给 AdaLN 生成 (γ, β) 调制信号。
++        #
++        # 注意：这里不要零初始化最后一层！
++        # ada_lns 的零初始化已经提供了恒等起点（DiT adaLN-Zero:
++        # Peebles & Xie, "Scalable Diffusion Models with Transformers",
++        # ICCV 2023, arXiv:2212.09748）；若这里再零初始化，则 cond_embed ≡ 0，
++        #   ∂L/∂W_ada       = ∂L/∂γ · cond_embedᵀ = 0
++        #   ∂L/∂cond_embed  = ∂L/∂γ · W_adaᵀ       = 0
++        # 形成双向死锁，条件通路永远启动不了（本项目已踩过此坑）。
++        self.spectrum_head = torch.nn.Sequential(
+             torch.nn.Linear(2 * self.d_model, 2 * self.d_model),
+             torch.nn.GELU(),
+             torch.nn.Linear(2 * self.d_model, self.d_model),
+         )
+-        torch.nn.init.zeros_(self.cond_fuse[-1].weight)
+-        torch.nn.init.zeros_(self.cond_fuse[-1].bias)
+ 
+-    def num_features(self):
+-        return 1
++        # peptide_head：给 TransformerDecoder 生成 global token。
++        #
++        # 尾部必须 LayerNorm：
++        #   - 与 token_encoder 输出、positional_encoder 输出同量级（std ≈ 1）
++        #   - 避免 global token（位置 0）主导 decoder 的 self-attention
++        #   - 单独一个 LN 让 peptide 端量级不受 spectrum 端训练动态影响
++        #     （对应 Ruder 2017 中 hard sharing 下任务输出尺度需各自稳定的
++        #      讨论；也对应 MMoE/PLE 把任务特定塔独立出来的动机）
++        self.peptide_head = torch.nn.Sequential(
++            torch.nn.Linear(2 * self.d_model, self.d_model),
++            torch.nn.GELU(),
++            torch.nn.Linear(self.d_model, self.d_model),
++            torch.nn.LayerNorm(self.d_model),
++        )
+ 
+-    def forward(self, precursors_mass, precursors_charge):
++    # ---------- 共享底层 ----------
++    def encode_base(self, precursors_mass, precursors_charge):
++        """
++        两个下游任务共享的 precursor 表示（Caruana 1997 的 shared bottom）。
++
++        :param precursors_mass:   (b,) 或 (b, 1)，前体质量
++        :param precursors_charge: (b,) 或 (b, 1)，前体电荷（0 表示未知）
++        :return: h_base (b, 2d)，mass 与 charge 的拼接表示
++        """
+         # 统一形状为 (b,)
+-        #self._utils.parse_var(precursors_mass,'a')
+-        #self._utils.parse_var(precursors_charge,'a')
+         precursors_mass = precursors_mass.flatten()
+         precursors_charge = precursors_charge.flatten()
+-        #self._utils.parse_var(precursors_mass,'b')
+-        #self._utils.parse_var(precursors_charge,'b')
+ 
+-        # ---------- mass 编码 ----------
++        # ---- mass 编码 ----
+         mass_clamped = precursors_mass.clamp(self.precursor_min_mass, self.precursor_max_mass)
+-        #self._utils.parse_var(mass_clamped,'a')
+-        #self._utils.parse_var(mass_clamped[..., None],'b')
+-        mass_fourier = self.precursor_mass_fourier(mass_clamped[..., None]) # (b, 1, F)
+-        #self._utils.parse_var(mass_fourier,'c')
+-        #self._utils.parse_var(self.mass_proj(mass_fourier),'d')
+-        #self._utils.parse_var(self.mass_norm(self.mass_proj(mass_fourier)),'e')
+-
+-        masses = self.mass_norm(self.mass_proj(mass_fourier)) # (b, d)
+-        #self._utils.parse_var(masses, 'f')
++        mass_fourier = self.precursor_mass_fourier(mass_clamped[..., None])   # (b, 1, F)
++        masses = self.mass_norm(self.mass_proj(mass_fourier)).squeeze(1)      # (b, d)
+ 
+-        # ---------- charge 编码 ----------
++        # ---- charge 编码 ----
++        # charge=0 表示"未知电荷"，clamp 保证 embedding 索引合法 (0..max_charge)
+         charge_idx = precursors_charge.int().clamp(min=0, max=self.max_charge)
+-        #self._utils.parse_var(charge_idx,'a')
+-        charges = self.charge_norm(self.charge_encoder(charge_idx)) # (b, d)
+-        #self._utils.parse_var(self.charge_encoder(charge_idx),'b')
+-        #self._utils.parse_var(charges,'c')
++        charges = self.charge_norm(self.charge_encoder(charge_idx))           # (b, d)
++
++        # ---- 拼接 ----
++        h_base = torch.cat([masses, charges], dim=-1)                         # (b, 2d)
++        return h_base
+ 
+-        # ---------- 融合 ----------
++    # ---------- 下游 head ----------
++    def forward_spectrum(self, precursors_mass, precursors_charge):
++        """
++        spectrum 分支：生成 AdaLN 调制条件。
++
++        对应 shared bottom 结构的第一个任务塔（Ruder 2017 的
++        "task-specific tower"），输出 (b, 1, d) 供 TransformerEncoder
++        的 AdaLN 使用。
++
++        :return: cond_embed (b, 1, d)
++        """
++        h_base = self.encode_base(precursors_mass, precursors_charge)
++        return self.spectrum_head(h_base).unsqueeze(1)   # (b, 1, d)
++
++    def forward_peptide(self, precursors_mass, precursors_charge):
++        """
++        peptide 分支：生成 TransformerDecoder 的 global token。
+ 
++        对应 shared bottom 结构的第二个任务塔，输出 (b, d)，与
++        token_encoder 输出同量级。
+ 
+-        cond = torch.cat([masses, charges], dim=-1)  # (b, 2d)
+-        cond_embed = self.cond_fuse(cond).unsqueeze(1)  # (b, 1, d)
+-        #self._utils.parse_var(cond,'e')
+-        #self._utils.parse_var(cond_embed,'f')
++        训练策略说明（对应 MMoE, KDD 2018 与 PLE, RecSys 2020 指出的
++        任务冲突问题）：
++        - 预训练阶段：仅 mz loss 驱动 shared bottom，peptide 分支不参与。
++        - 监督阶段：可以冻结 shared bottom（对mass_proj / charge_encoder等使用requires_grad=False），
++        只训练 peptide_head 与 decoder，避免 mz loss 的梯度主导 precursor 表示、损害其物理一致性。
++        若确需联合训练，可对 peptide 分支梯度做缩放，或在 shared bottom
++        之后引入门控（MMoE）以缓解 seesaw 现象。
+ 
+-        #sys.exit()
++        :return: global_token (b, 1, d)，已 unsqueeze 便于直接拼接到 token 序列前端
++        """
++        h_base = self.encode_base(precursors_mass, precursors_charge)
++        return self.peptide_head(h_base).unsqueeze(1)   # (b, 1, d)
+ 
+-        return cond_embed
++    def forward(self, precursors_mass, precursors_charge):
++        raise NotImplementedError(
++            "Use forward_spectrum() or forward_peptide() explicitly."
++        )
+ 
+ class PeakEncoder(nn.Module):
+     def __init__(self, configs):
+@@ -327,10 +436,6 @@ class PeakEncoder(nn.Module):
+         self.peak_feedforward_depth = configs.get('peak_feedforward_depth', 5)
+         self.ff_bias = configs.get('ff_bias', True)
+ 
+-        #self._utils.parse_var(self.fourier_mz.num_features(), 'self.fourier_mz.num_features()')
+-        #self._utils.parse_var(self.peak_feedforward_hidden_dim, 'self.peak_feedforward_hidden_dim')
+-        #self._utils.parse_var(self.peak_feedforward_depth, 'self.peak_feedforward_depth')
+-
+         # FFN 将傅里叶特征映射到 self.d_model
+         self.ff_fourier_mz = FeedForward(
+             in_dim = self.fourier_mz.num_features(),
+@@ -350,17 +455,15 @@ class PeakEncoder(nn.Module):
+             dropout = self.dropout,
+             bias = self.ff_bias
+         )
+-        #sys.exit()
+ 
+     def num_features(self):
+         return self.ff_fourier_mz.out_dim, self.ff_fourier_intensity.out_dim
+ 
+     def forward(self, X: torch.Tensor):
+-        # self._utils.parse_var(X)
+         mz = X[..., [0]]
+         intensity = X[..., [1]]
+         mz_fourier = self.fourier_mz(mz)
+-        echo_fourier = self.fourier_echo(mz)
++        echo_fourier = self.fourier_echo(mz) if self.use_echo else None
+         intensity_fourier = self.fourier_intensity(intensity)
+ 
+         mz_fourier_ff = self.ff_fourier_mz(mz_fourier)
+@@ -368,14 +471,10 @@ class PeakEncoder(nn.Module):
+ 
+         padding_mask = (mz == 0).squeeze(-1)
+ 
+-        echoes = None
+-        if self.use_echo:
+-            echoes = echo_fourier.unsqueeze(2) - echo_fourier.unsqueeze(1)
+-
+-        return mz_fourier_ff, intensity_fourier_ff, padding_mask, echoes
++        return mz_fourier_ff, intensity_fourier_ff, padding_mask, echo_fourier
+ 
+ class PeakDecoder(torch.nn.Module):
+-    def __init__(self, configs):
++    def __init__(self, configs=None):
+         super().__init__()
+         self.peak_max_mz = configs.get('peak_max_mz', 6000.0)
+         self.bin_size = configs.get('hot_mz_bin_size', 0.05)
+@@ -384,6 +483,7 @@ class PeakDecoder(torch.nn.Module):
+         self.d_model = configs.get('d_model', 512)
+         self.dropout = configs.get('dropout', 0.1)
+ 
++
+         # ========== 预训练输出头 ==========
+         # m/z 预测头（分类）
+         self.ff_out = FeedForward(
+@@ -434,7 +534,7 @@ class PeakDecoder(torch.nn.Module):
+         return self.ff_out(x)
+ 
+ class SpectrumEncoder(nn.Module):
+-    def __init__(self, configs = None, pretrain_mode=False):
++    def __init__(self, configs = None):
+         super().__init__()
+         if configs is None:
+             raise ValueError("configs must be provided")
+@@ -442,45 +542,32 @@ class SpectrumEncoder(nn.Module):
+             raise ValueError("configs must be a dict")
+ 
+         self._utils = UTILS()
+-        self._pretrain_mode = pretrain_mode
+-        self.focal_loss_gamma = configs.get('focal_loss_gamma', 5)
+ 
+         self.dim_feedforward = configs.get('dim_feedforward')
+-
+-        self.precursor_encoder = PrecursorEncoder(configs)
+         self.peak_encoder = PeakEncoder(configs)
+-        self.peak_decoder = None
+-        if(self._pretrain_mode):
+-            self.peak_decoder = PeakDecoder(configs)
+         self.transformer_encoder = TransformerEncoder(configs)
+ 
+-        # 损失函数
+-        self.mz_masking_loss = FocalLoss(gamma=self.focal_loss_gamma, return_softmax_out=True)
+ 
+     def forward(
+             self,
+             spectra: torch.Tensor,
+-            precursors_mass,
+-            precursors_charge,
+-            precursors_mz,
++            spectrum_cond,
+             *args: torch.Tensor,
+             mask: torch.Tensor | None = None,
+             **kwargs: dict,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+-        # Encode the precursor
+-        precursor_cond = self.precursor_encoder(precursors_mass, precursors_charge)
+         # Encode the peaks
+-        mz_encoded, intensity_encoded, padding_mask, echoes = self.peak_encoder(spectra)
++        mz_encoded, intensity_encoded, padding_mask, echo_fourier = self.peak_encoder(spectra)
+ 
+         out = self.transformer_encoder(
+-            precursor_cond,
++            spectrum_cond,
+             mz_encoded,
+             intensity_encoded,
+             padding_mask,
+-            echoes
++            echo_fourier
+         )
+ 
+-        return out, padding_mask, echoes
++        return out, padding_mask, echo_fourier
+ 
+ class TransformerEncoder(nn.Module):
+     """Self-attention Transformer Encoder"""
+@@ -546,7 +633,7 @@ class TransformerEncoder(nn.Module):
+     def gradient_checkpointing_enable(self):
+         self._gradient_checkpointing = True
+ 
+-    def _layer_forward(self, i, x, src_mask, echoes, cond_embed=None):
++    def _layer_forward(self, i, x, src_mask, echo_fourier, spectrum_cond=None):
+         pre_norm = self.pre_norm
+         post_norm = not pre_norm
+         att = self.atts[i]
+@@ -555,12 +642,12 @@ class TransformerEncoder(nn.Module):
+         ff_scale = self.scales[2 * i + 1]
+ 
+         # 本层的 γ/β
+-        if cond_embed is not None:
++        if spectrum_cond is not None:
+             # AdaLN: h = LN(x) * (1 + γ) + β
+             # Refs: DiT (Peebles & Xie, ICCV 2023, arXiv:2212.09748);
+             #       FiLM (Perez et al., AAAI 2018, arXiv:1709.07871);
+             #       StyleGAN AdaIN (Karras et al., CVPR 2019)
+-            gamma1, beta1, gamma2, beta2 = self.ada_lns[i](cond_embed).chunk(4, dim=-1)
++            gamma1, beta1, gamma2, beta2 = self.ada_lns[i](spectrum_cond).chunk(4, dim=-1)
+         else:
+             gamma1 = beta1 = gamma2 = beta2 = None
+ 
+@@ -569,7 +656,7 @@ class TransformerEncoder(nn.Module):
+         h = att_scale(x) if pre_norm else x
+         if gamma1 is not None:
+             h = h * (1 + gamma1) + beta1
+-        h, _ = att(q=h, k=h, v=h, mask=src_mask, echoes=echoes)
++        h, _ = att(q=h, k=h, v=h, mask=src_mask, echo_fourier=echo_fourier)
+         x = residual + F.dropout(h, p=self.dropout, training=self.training)
+         x = att_scale(x) if post_norm else x
+ 
+@@ -583,22 +670,20 @@ class TransformerEncoder(nn.Module):
+         x = ff_scale(x) if post_norm else x
+         return x
+ 
+-    def forward(self, precursor_cond, mz_encoded, intensity_encoded, padding_mask, echoes):
++    def forward(self, spectrum_cond, mz_encoded, intensity_encoded, padding_mask, echo_fourier):
+         peaks_encoded = torch.cat([mz_encoded, intensity_encoded], dim=-1)
+         peaks = self.peak_combiner(peaks_encoded)
+-
+-        cond_embed = precursor_cond
+         src_mask = padding_mask
+ 
+         x = F.dropout(peaks, p=self.dropout, training=self.training)
+         for i in range(self.n_layers):
+             if self._gradient_checkpointing and self.training:
+                 x = torch.utils.checkpoint.checkpoint(
+-                    self._layer_forward, i, x, src_mask, echoes, cond_embed,
++                    self._layer_forward, i, x, src_mask, echo_fourier, spectrum_cond,
+                     use_reentrant=False,
+                 )
+             else:
+-                x = self._layer_forward(i, x, src_mask, echoes, cond_embed)
++                x = self._layer_forward(i, x, src_mask, echo_fourier, spectrum_cond)
+ 
+         x = self.scales[-1](x) if self.pre_norm else x
+         return x
+@@ -670,12 +755,6 @@ class FocalLoss(nn.Module):
+             # log_softmax 数值稳定：内部减 max，不产生 -inf
+             log_p = F.log_softmax(inputs, dim=-1)               # (..., C)
+             target_idx = torch.argmax(targets, dim=-1)          # (...)
+-
+-            #self._utils.parse_var(inputs)
+-            #self._utils.parse_var(log_p)
+-            #self._utils.parse_var(targets)
+-            #self._utils.parse_var(target_idx)
+-            #sys.exit()
+             # gather 一次拿到 target 类的 log 概率（在 log 域稳定），
+             # 直接取负号即为 cross-entropy；比 `nll_loss(transpose(...))`
+             # 对任意维度输入都更鲁棒，且下面 focal term 复用同一 `log_p_t`
+@@ -683,25 +762,15 @@ class FocalLoss(nn.Module):
+             log_p_t = log_p.gather(-1, target_idx.unsqueeze(-1)).squeeze(-1)  # (...)
+             loss = -log_p_t                                                  # (...)
+ 
+-            #self._utils.parse_var(target_idx.unsqueeze(-1),'target_idx.unsqueeze(-1)')
+-            #self._utils.parse_var(log_p.gather(-1, target_idx.unsqueeze(-1)), 'log_p.gather(-1, target_idx.unsqueeze(-1))')
+-            #self._utils.parse_var(log_p_t)
+-
+             if self.gamma > 0:
+                 p_t = log_p_t.exp()
+                 #self._utils.parse_var(p_t)
+                 # clamp 防御 p_t 因浮点误差微 > 1
+                 fl_term = (1.0 - p_t).clamp(min=0.0) ** self.gamma
+-                #self._utils.parse_var((1.0 - p_t).clamp(min=0.0),'(1.0 - p_t).clamp(min=0.0)')
+-                #self._utils.parse_var(self.gamma,'self.gamma')
+-                #self._utils.parse_var(fl_term)
++
+                 # 沿用原 Lin et al. 的 "reweighting" 语义：focal 权重不参与梯度，
+                 # 只放大难样本的 CE 梯度（与 binary 分支的 `fl_term.detach()` 一致）。
+-                #self._utils.parse_var(loss,'a')
+                 loss = fl_term.detach() * loss
+-                #self._utils.parse_var(loss,'b')
+-
+-            #sys.exit()
+ 
+             if mask is not None:
+                 loss = loss * mask
+@@ -769,6 +838,8 @@ class MultiheadAttention(nn.Module):
+             self.biases = torch.nn.Parameter(torch.Tensor(4 * self.d_model))
+ 
+         if(self.d_echo_params and self.mhatype=='regular'):
++            expected = 2 * configs.get('echo_fourier_num_freqs', 64)  # funcs='both' 时为 2×
++            assert self.d_echo_params == expected, f"d_echo_params ({self.d_echo_params}) must equal echo_fourier feature dim ({expected})"
+             self.lin_echo = nn.Linear(self.d_echo_params, self.n_heads, bias=False)
+ 
+         # initializing
+@@ -785,7 +856,7 @@ class MultiheadAttention(nn.Module):
+             self.additive_v = torch.nn.Parameter(torch.Tensor(self.n_heads, self.head_dim))
+             nn.init.normal_(self.additive_v, mean=mean, std=std)
+ 
+-    def forward(self, q, k, v, mask, echoes=None, do_proj_qkv=True):
++    def forward(self, q, k, v, mask, echo_fourier=None, do_proj_qkv=True):
+         """
+         TODO: document shapes.
+ 
+@@ -821,17 +892,16 @@ class MultiheadAttention(nn.Module):
+             raise NotImplementedError(f'"{self.attn_mech}" attention mechanism is not implemented.')
+         att_weights = att_weights * self.scale
+ 
+-        if echoes is not None:
++        if echo_fourier is not None:
+             if self.mhatype == 'ref':
+                 raise ValueError("ref attention should not receive echoes")
+             if self.d_echo_params:
+-                # (bs, n, n, dists_d) -> (bs, n, n, n_heads) -> (bs, n_heads, n, n) = A.shape
+-                att_bias = self.lin_echo(echoes).permute(0, 3, 1, 2)
++                p = self.lin_echo(echo_fourier).permute(0, 2, 1)  # (b, n_heads, n)
++                att_bias = p.unsqueeze(-1) - p.unsqueeze(-2)  # (b, n_heads, n, n) 广播
+             else:
+-                # (bs, n, n, dists_d) -> (bs, 1, n, n) broadcastable with A
+-                d_echo = echoes.shape[-1]
+-                att_bias = echoes.sum(dim=-1).unsqueeze(1)
+-                att_bias = att_bias / (d_echo ** 0.5)
++                s = echo_fourier.sum(-1) / (echo_fourier.shape[-1] ** 0.5)  # (b, n)
++                att_bias = s.unsqueeze(1).unsqueeze(-1) - s.unsqueeze(1).unsqueeze(-2)
++
+             att_weights = att_weights + att_bias
+ 
+         if mask is not None:
+@@ -992,19 +1062,19 @@ class PositionalEncoder(FloatEncoder):
+ class PeptideDecoder(ModelMixin):
+     def __init__(
+             self,
+-            configs,
++            configs=None,
+             n_tokens: int = None,
+             padding_int: int  = None,
+             positional_encoder: PositionalEncoder | bool = True
+     ) -> None:
+         """Initialize a PeptideDecoder."""
+         super().__init__()
++        self._utils = UTILS()
+         self.d_model = configs.get('d_model', 512)
+         self.n_heads = configs.get('n_heads', 8)
+         self.dim_feedforward = configs.get('dim_feedforward', 1024)
+         self.n_layers = configs.get('n_layers', 9)
+         self.dropout = configs.get('dropout', 0.0)
+-        self.max_charge = configs.get('max_charge', 10)
+ 
+         if (isinstance(n_tokens, int) and isinstance(padding_int, int)):
+             self.n_tokens = n_tokens
+@@ -1039,9 +1109,6 @@ class PeptideDecoder(ModelMixin):
+             num_layers=self.n_layers,
+         )
+ 
+-        self.charge_encoder = torch.nn.Embedding(self.max_charge, self.d_model)
+-        self.mass_encoder = FloatEncoder(self.d_model)
+-
+         self.final = torch.nn.Linear(
+             self.d_model, self.token_encoder.num_embeddings
+         )
+@@ -1054,7 +1121,7 @@ class PeptideDecoder(ModelMixin):
+             memory_key_padding_mask: torch.Tensor | None = None,
+             memory_mask: torch.Tensor | None = None,
+             tgt_mask: torch.Tensor | None = None,
+-            precursors: torch.Tensor | None = None,
++            global_token: torch.Tensor | None = None,
+             **kwargs,
+     ) -> torch.Tensor:
+         """Embed a collection of sequences.
+@@ -1096,18 +1163,22 @@ class PeptideDecoder(ModelMixin):
+         """
+ 
+         # Prepare sequences
++        '''
+         if tokens is None:
+             tokens = torch.tensor([[]]).to(self.device)
++        '''
++        assert global_token is not None, "PeptideDecoder.embed: global_token must be provided"
++
++        if tokens is None:
++            tokens = torch.empty(
++                global_token.shape[0], 0,  # ← 从 global_token 推断 batch
++                dtype=torch.long,
++                device=self.device,
++            )
+ 
+         # Encode everything:
+         encoded = self.token_encoder(tokens)
+-
+-        # Add the global token
+-        masses = self.mass_encoder(precursors[:, None, 0]).squeeze(1)
+-        charges = self.charge_encoder(precursors[:, 1].int() - 1)
+-        global_token = masses + charges
+-
+-        encoded = torch.cat([global_token[:, None, :], encoded], dim=1)
++        encoded = torch.cat([global_token, encoded], dim=1)
+ 
+         # Create the padding mask:
+         tgt_key_padding_mask = encoded.sum(axis=2) == 0
+@@ -1138,7 +1209,7 @@ class PeptideDecoder(ModelMixin):
+             memory_key_padding_mask: torch.Tensor | None = None,
+             memory_mask: torch.Tensor | None = None,
+             tgt_mask: torch.Tensor | None = None,
+-            precursors: torch.Tensor | None = None,
++            global_token: torch.Tensor | None = None,
+             **kwargs,
+     ) -> torch.Tensor:
+         """Decode a collection of sequences.
+@@ -1184,7 +1255,7 @@ class PeptideDecoder(ModelMixin):
+             memory_key_padding_mask=memory_key_padding_mask,
+             memory_mask=memory_mask,
+             tgt_mask=tgt_mask,
+-            precursors=precursors,
++            global_token=global_token,
+             **kwargs,
+         )
+         return self.final(emb)
+@@ -1195,6 +1266,7 @@ class PeptideTokenizer():
+         self.start_token = start_token
+         self.stop_token = stop_token
+         self.replace_isoleucine_and_leucine_with_X = replace_isoleucine_and_leucine_with_X
++        self._utils = UTILS()
+ 
+         if self.replace_isoleucine_and_leucine_with_X:
+             self.residues["X"] = self.residues["I"] if ("I" in self.residues) else self.residues["L"]
+@@ -1243,7 +1315,8 @@ class PeptideTokenizer():
+         try:
+             out = []
+             for seq in sequences:
+-                tokens = seq
++                tokens = list(seq)
++
+                 if add_start and tokens[0] != self.start_token:
+                     tokens.insert(0, self.start_token)
+ 

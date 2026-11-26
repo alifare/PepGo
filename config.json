@@ -106,6 +106,7 @@
 			"focal_loss_gamma": 5
 		},
 		"Trainer":{
+			"freeze_encoder": false,
 			"accelerator": "auto",
 			"devices": "auto",
 			"precision": "32-true",

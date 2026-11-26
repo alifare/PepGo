@@ -2,11 +2,14 @@
 import os
 import sys
 import glob
+import warnings
 
 import time
 from datetime import datetime
 
 import numpy as np
+from ase.io.espresso_namelist import keys
+
 np.set_printoptions(suppress=True)
 
 from typing import Union
@@ -219,41 +222,6 @@ class MODEL:
 
         self.isotope_error_range = self._configs['MCTTS']['Tree']['isotope_error_range']
 
-    def spec_collate_oldCasanovo(self, item):
-        #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' started '+ '+'*100)
-        spectra = []
-        peptides = []
-        total_mass = []
-        charge = []
-        precursors = []
-
-        for i in item:
-            #spectra.append(torch.tensor(i[0]))
-            s=torch.tensor(i[0])
-
-            int_array = torch.sqrt(s[:,1])
-            int_array /= torch.linalg.norm(int_array)
-            s[:,1] = int_array
-
-            spectra.append(s)
-
-            peptides.append(i[1])
-            total_mass.append(i[2])
-            charge.append(i[3])
-
-            #calc_mass = (calc_mass / charge) + self._proton
-            mz = (i[2][0] / i[3][0]) + self._proton
-
-            precursors.append([i[2][0], i[3][0], mz])
-
-        spectra = torch.nn.utils.rnn.pad_sequence(spectra, batch_first=True)
-        precursors = torch.tensor(precursors)
-
-        batch = [spectra, precursors, peptides]
-
-        #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' ended '+ '+'*100)
-        return(batch)
-
     def spec_collate(self, item):
         #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' started '+ '+'*100)
         spectra = []
@@ -294,12 +262,6 @@ class MODEL:
             prec_mass = i[2][0]
             prec_charge = i[3][0]
             prec_mz = (prec_mass / prec_charge) + self._proton
-            #prec_intensity = 1.1  # DreaMS 论文固定值
-            #prec_token = torch.tensor([[prec_mz, prec_intensity]], dtype=s.dtype)
-
-            #self._utils.parse_var(s)
-            #s = torch.cat([prec_token, s], dim=0)
-            #self._utils.parse_var(s)
 
             spectra.append(s)
             peptides.append(i[1])
@@ -351,12 +313,20 @@ class MODEL:
             os.remove(best_link)
         os.symlink(os.path.basename(best_src), best_link)
 
-    def pretrain(self, pretrain_spec=None, prevalid_spec=None):
+    def pretrain(self, pretrain_spec=None, prevalid_spec=None, resume_from=None):
         #Training self.Transformer_N
         print('pretrain_spec',end=':')
         print(pretrain_spec)
         print('prevalid_spec',end=':')
         print(prevalid_spec)
+
+        #resume_from = self.resolve_checkpoint_path(resume_from, name="resume_from", allow_none=True)
+
+        if resume_from is None:
+            print("Pretraining started from scratch.")
+        else:
+            print(f"Resuming pretraining from {resume_from}.")
+
         pretrain_spec_set = HDF(pretrain_spec)
         train_spec_set_loader = torch.utils.data.DataLoader(
             pretrain_spec_set,
@@ -376,40 +346,24 @@ class MODEL:
                 collate_fn=self.spec_collate
             )
 
-        self.pretrainer.fit(self.Transformer_encoder, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
+        self.pretrainer.fit(
+            self.Transformer_encoder,
+            train_dataloaders=train_spec_set_loader,
+            val_dataloaders=valid_spec_set_loader,
+            ckpt_path=resume_from,
+        )
         self._create_best_symlink(self.pretrainer)
 
-    def train(self, train_spec=None, valid_spec=None, pretrained_ckpt=None, model_N=None, model_C=None):
-        if pretrained_ckpt:
-            print(f"Loading pretrained weights from {pretrained_ckpt}")
-            # 加载检查点
-            checkpoint = torch.load(pretrained_ckpt, map_location='cpu', weights_only=False)
-            state_dict = checkpoint.get('state_dict', checkpoint)
-            keys_N = set(self.Transformer_N.state_dict().keys())
-            keys_C = set(self.Transformer_C.state_dict().keys())
-            # 检查是否完全相同
-            if keys_N == keys_C:
-                print("✅ Keys are identical! Models have the same structure.")
-            else:
-                raise ValueError('❌ Keys are different!')
-            # 获取模型当前状态字典
-            model_state_dict = self.Transformer_N.state_dict()
-
-            # 过滤形状匹配的键
-            filtered_state_dict = {}
-            for key, value in state_dict.items():
-                if key in model_state_dict and value.shape == model_state_dict[key].shape:
-                    filtered_state_dict[key] = value
-                else:
-                    print(f"Skipping {key}: shape mismatch or not found")
-
-            # 加载到两个模型
-            self.Transformer_N.load_state_dict(filtered_state_dict, strict=False)
-            self.Transformer_C.load_state_dict(filtered_state_dict, strict=False)
-
-            print(f"✅ Loaded {len(filtered_state_dict)}/{len(model_state_dict)} parameters to both Transformer_N and Transformer_C")
+    def train(self, train_spec=None, valid_spec=None, resume_from_N=None, resume_from_C=None):
+        #resume_from_N = self.resolve_checkpoint_path(resume_from_N, name="resume_from_N", allow_none=True)
+        #resume_from_C = self.resolve_checkpoint_path(resume_from_C, name="resume_from_C", allow_none=True)
 
         #Training self.Transformer_N
+        if resume_from_N is None:
+            print("Training N started from scratch.")
+        else:
+            print(f"Resuming training N from {resume_from_N}.")
+
         train_spec_set = HDF(train_spec)
         train_spec_set_loader = torch.utils.data.DataLoader(
             train_spec_set,
@@ -427,10 +381,20 @@ class MODEL:
                 num_workers=self.Trainer_configs.get('num_workers'),
                 collate_fn=self.spec_collate
             )
-        self.trainer_N.fit(self.Transformer_N, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
+        self.trainer_N.fit(
+            self.Transformer_N,
+            train_dataloaders=train_spec_set_loader,
+            val_dataloaders=valid_spec_set_loader,
+            ckpt_path=resume_from_N,
+        )
         self._create_best_symlink(self.trainer_N)
 
         #Training self.Transformer_C
+        if resume_from_C is None:
+            print("Training C started from scratch.")
+        else:
+            print(f"Resuming training C from {resume_from_C}.")
+
         train_spec_set = HDF(train_spec, reverse = True)
         train_spec_set_loader = torch.utils.data.DataLoader(
             train_spec_set,
@@ -448,7 +412,12 @@ class MODEL:
                 num_workers=self.Trainer_configs.get('num_workers'),
                 collate_fn=self.spec_collate
             )
-        self.trainer_C.fit(self.Transformer_C, train_dataloaders=train_spec_set_loader, val_dataloaders=valid_spec_set_loader)
+        self.trainer_C.fit(
+            self.Transformer_C,
+            train_dataloaders=train_spec_set_loader,
+            val_dataloaders=valid_spec_set_loader,
+            ckpt_path=resume_from_C,
+        )
         self._create_best_symlink(self.trainer_C)
 
 
@@ -511,53 +480,55 @@ class MODEL:
         print("推理完成！")
 
     def configure_callbacks(self, mode:str =None, model_dir:str =None):
-        assert mode in ('pretrain', 'train'), f"unknown mode: {mode!r}"
         checkpoints_dir = os.path.join(model_dir, 'checkpoints')
 
         if(mode=='pretrain'):
-            # 回调1：专职保存“最佳”模型（top-k），不再管理 last
+            # 回调1：专职保存“最佳”模型
             best_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
-                filename='pretrained-encoder-best-{epoch:02d}-{pretrain_val_mz_loss:.4f}',
+                filename=self.current_datetime + '-pretrained-encoder-best-{epoch:02d}-{pretrain_val_mz_loss:.4f}',  # 加 'best-' 前缀区分
                 every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
                 monitor="pretrain_val_mz_loss",
                 mode="min",
-                save_top_k=self.Pretrain_configs.get('save_top_k', 1),
-                save_last=False,  # 关键：不在此回调中管理 last
+                save_top_k=1,
+                save_last=False,  # 最佳模型回调不管理 last.ckpt
                 enable_version_counter=False,
             )
-
-            # 回调2：专职保存“最新”状态（last.ckpt）
+            # 回调2：专职保存“最新”状态 (last.ckpt)
             last_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
-                save_top_k=0,  # 关键：不参与 top-k 竞争，让 save_last 恢复持续更新
-                save_last=True,
+                filename=self.current_datetime + '-pretrained-encoder-last-{epoch:02d}-{pretrain_val_mz_loss:.4f}',  # 加 'last-' 前缀区分
                 every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
+                save_top_k=1,  # 关键：设为1，保存每个epoch的最新状态
+                monitor=None,  # monitor=None 时，save_top_k=1 的行为是保存最后一个epoch
+                save_last='link',  # 创建 last.ckpt 符号链接指向刚刚保存的动态文件
                 enable_version_counter=False,
             )
-        elif(mode=='train'):
+        elif(mode=='train' or mode=='finetune'):
             # 回调1：专职保存“最佳”模型（top-k）
             best_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
-                filename=self.current_datetime + "-{epoch:02d}-{step}-{valid_CELoss:.3f}",
+                filename=self.current_datetime + "-best-{epoch:02d}-{step}-{valid_CELoss:.4f}",  # 加 best- 前缀
                 every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
                 monitor="valid_CELoss",
                 mode="min",
-                save_top_k=self.Trainer_configs.get('save_top_k', 1),
+                save_top_k=1,
                 save_last=False,  # 关键：不在此回调中管理 last
                 enable_version_counter=False,
             )
-
             # 回调2：专职保存“最新”状态（last.ckpt）
             last_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
-                save_top_k=0,  # 关键：不参与 top-k，让 save_last 持续更新
-                save_last=True,
+                filename=self.current_datetime + "-last-{epoch:02d}-{step}-{valid_CELoss:.4f}",  # 加 last- 前缀，与 best 区分
+                save_top_k=1,  # 只保留最新的一个动态命名文件
+                monitor=None,  # monitor=None 时，save_top_k=1 保存“最后一个 epoch”的状态
+                save_last='link',  # 关键：创建 last.ckpt 符号链接指向该文件
                 every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
                 enable_version_counter=False,
             )
+        else:
+            raise ValueError(f"Unknown mode: {mode!r}")
 
-        self.best_cb = best_cb
         callbacks = [best_cb, last_cb]
 
         return(callbacks)
@@ -616,6 +587,19 @@ class MODEL:
                 strategy=self._get_strategy(),
                 logger=loggers if loggers else False,
             )
+        elif mode == 'finetune':
+            additional_cfg = dict(
+                max_epochs=self.Trainer_configs.get('max_epochs'),
+                num_sanity_val_steps=self.Trainer_configs.get('num_sanity_val_steps'),
+                accumulate_grad_batches=self.Trainer_configs.get('accumulate_grad_batches'),
+                gradient_clip_val=self.Trainer_configs.get('gradient_clip_val'),
+                gradient_clip_algorithm=self.Trainer_configs.get('gradient_clip_algorithm'),
+                callbacks=callbacks,
+                check_val_every_n_epoch=self.Trainer_configs.get('check_val_every_n_epoch', 1),
+                enable_checkpointing=True,
+                logger=loggers if loggers else False,  # 使用创建好的 loggers
+                strategy=self._get_strategy(),
+            )
         elif mode == 'train':
             additional_cfg = dict(
                 max_epochs=self.Trainer_configs.get('max_epochs'),
@@ -637,7 +621,7 @@ class MODEL:
                 strategy="auto"
             )
         else:
-            raise ValueError('The mode must be pretrain, train, or predict!')
+            raise ValueError('The mode must be pretrain, finetune, train, or predict!')
 
         # ===== 6. 合并配置 =====
         trainer_cfg.update(additional_cfg)
@@ -646,7 +630,7 @@ class MODEL:
         trainer = pl.Trainer(**trainer_cfg)
         return trainer
 
-    def initialize_models(self, mode=None, encoder=None, models_dir=None, prescan_spec=None) -> None:
+    def initialize_models(self, mode=None, encoder=None, models_dir=None, prescan_spec=None, pretrained_ckpt=None) -> None:
 
         def prescan(data_loader):
             if data_loader is None:
@@ -691,6 +675,17 @@ class MODEL:
             self.pretrainer = self.initialize_trainer(mode=mode, model_dir=model_dir_encoder)
             self.Transformer_encoder = self.initialize_one_model(mode=mode, encoder=encoder, model_dir=model_dir_encoder)
             self.train_batch_size, self.valid_batch_size, self.test_batch_size =self.Transformer_encoder.train_sizes
+        elif(mode=='finetune'):
+            model_dir_N = os.path.join(models_dir, 'ckpt_N')
+            model_dir_C = os.path.join(models_dir, 'ckpt_C')
+            self.trainer_N = self.initialize_trainer(mode=mode, model_dir=model_dir_N)
+            self.trainer_C = self.initialize_trainer(mode=mode, model_dir=model_dir_C)
+
+            self.Transformer_N = self.initialize_one_model(mode=mode, encoder=encoder, ckpt_path=pretrained_ckpt)
+            self.Transformer_C = self.initialize_one_model(mode=mode, encoder=encoder, ckpt_path=pretrained_ckpt)
+
+            self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
+
         elif(mode=='train' or mode=='predict'):
             model_dir_N = os.path.join(models_dir, 'ckpt_N')
             model_dir_C = os.path.join(models_dir, 'ckpt_C')
@@ -706,10 +701,10 @@ class MODEL:
             self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
             #print(self.train_batch_size, self.valid_batch_size, self.test_batch_size)
 
-        if (prescan_spec is not None):
+        if prescan_spec is not None:
             prescan_batch_size=self.train_batch_size
             prescan_num_workers=self.Trainer_configs.get('num_workers')
-            if(mode=='pretrain'):
+            if mode=='pretrain':
                 prescan_batch_size=self.Pretrain_configs.get('pretrain_batch_size')
                 prescan_num_workers=self.Pretrain_configs.get('num_workers')
 
@@ -725,53 +720,99 @@ class MODEL:
             prescan(prescan_spec_set_loader)
             del prescan_spec_set, prescan_spec_set_loader
 
-    def initialize_one_model(self, mode=None, encoder=None, model_dir=None) -> None:
-        model_params = dict(configs=self._configs, meta=self._meta)
-        loaded_model_params = dict(configs=self._configs, meta=self._meta)
+    def _resolve_ckpt_path(self, mode, model_dir, ckpt_path, default_name):
+        """显式 ckpt_path 优先，否则用 model_dir/checkpoints/{default_name}。"""
+        if ckpt_path is None:
+            if model_dir is None:
+                raise ValueError(f"[{mode}] need ckpt_path or model_dir")
+            ckpt_path = os.path.join(model_dir, 'checkpoints', default_name)
 
-        loaded_model=None
-        if mode== 'pretrain':
-            loaded_model = Transformer(pretrain_mode=True, encoder=encoder, **model_params)
-        if mode== 'train':
-            loaded_model = Transformer(encoder=encoder, **model_params)
-        elif mode== 'predict':
-            #ckpt_file = os.path.join(model_dir, 'checkpoints', 'best.ckpt')
-            ckpt_files = glob.glob(os.path.join(model_dir, 'checkpoints', 'best*.ckpt'))
-            ckpt_file = ckpt_files[0] if ckpt_files else None
-            print('The .ckpt file loaded: '+ckpt_file)
-            if(not os.path.exists(ckpt_file)):
-                raise ValueError('Please check the directory of Transormer models!')
-            #self._utils.parse_var(device)
-            device='cpu'
+        ckpt_path = os.path.abspath(os.path.expanduser(str(ckpt_path)))
+        if not os.path.isfile(ckpt_path):
+            raise FileNotFoundError(f"[{mode}] checkpoint not found: {ckpt_path}")
+        print(f"[{mode}] loading checkpoint: {ckpt_path}")
+
+        return ckpt_path
+
+    def _load_ckpt(self, mode, ckpt_path):
+        """读取 ckpt，做 configs 一致性 warn，返回 (ckpt_hparams, state_dict)。"""
+        ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+        ckpt_hparams = ckpt.get('hyper_parameters', {})
+        state_dict = ckpt['state_dict']
+        del ckpt
+
+        ckpt_cfgs = ckpt_hparams.get('configs')
+        if ckpt_cfgs is not None and ckpt_cfgs != self._configs:
+            logger.warning(
+                f"[{mode}] configs mismatch between checkpoint and current config; "
+                f"rebuild with current configs, load weights from checkpoint."
+            )
+        return ckpt_hparams, state_dict
+
+    def initialize_one_model(self, mode=None, encoder=None, model_dir=None, ckpt_path=None) -> None:
+        hparams = dict(configs=self._configs, meta=self._meta)
+
+        init_model = None
+        if mode == 'pretrain':
+            init_model = Transformer(mode=mode, encoder=encoder, **hparams)
+
+        elif mode == 'train':
+            init_model = Transformer(mode=mode, encoder=encoder, **hparams)
+
+        elif mode == 'finetune':
+            ckpt_path = self._resolve_ckpt_path(mode, model_dir, ckpt_path, 'last.ckpt')
+            _, state_dict = self._load_ckpt(mode, ckpt_path)
+
+            # 排除 pretrain 专用的 peak_decoder
+            filtered = {
+                k: v for k, v in state_dict.items()
+                if not (k.startswith('peak_decoder.') or '.peak_decoder.' in k)
+            }
+
+            init_model = Transformer(
+                mode=mode,
+                configs=self._configs,
+                meta=self._meta,
+                encoder=encoder,
+            )
+            missing, unexpected = init_model.load_state_dict(filtered, strict=False)
+            logger.info(
+                f"[finetune] loaded {len(filtered)} tensors from {ckpt_path}; "
+                f"missing={len(missing)}, unexpected={len(unexpected)}"
+            )
+            if unexpected:
+                logger.warning(f"[finetune] unexpected: {unexpected[:5]}")
+            encoder_missing = [
+                k for k in missing
+                if k.startswith(('spectrum_encoder.', 'precursor_encoder.'))
+            ]
+            if encoder_missing:
+                logger.warning(f"[finetune] encoder keys missing: {encoder_missing[:5]}")
+
+        elif mode == 'predict':
+            ckpt_path = self._resolve_ckpt_path(mode, model_dir, ckpt_path, 'best.ckpt')
+            ckpt_hparams, state_dict = self._load_ckpt(mode, ckpt_path)
+
+            # predict 的 mode 由 ckpt 决定
+            ckpt_mode = ckpt_hparams.get('mode', mode)
+
+            init_model = Transformer(
+                mode=ckpt_mode,
+                configs=self._configs,
+                meta=self._meta,
+                encoder=encoder,
+            )
             try:
-                loaded_model = Transformer.load_from_checkpoint(
-                    ckpt_file, map_location=device, **loaded_model_params
-                )
+                init_model.load_state_dict(state_dict, strict=True)
+            except RuntimeError as e:
+                raise RuntimeError(f"[predict] failed to load {ckpt_path}: {e}") from e
 
-                architecture_params = set(model_params.keys()) - set(
-                    loaded_model_params.keys()
-                )
-                for param in architecture_params:
-                    if model_params[param] != loaded_model.hparams[param]:
-                        warnings.warn(
-                            f"Mismatching {param} parameter in "
-                            f"model checkpoint ({loaded_model.hparams[param]}) "
-                            f"vs config file ({model_params[param]}); "
-                            "using the checkpoint."
-                        )
-            except RuntimeError:
-                try:
-                    loaded_model = Transformer.load_from_checkpoint(
-                        ckpt_file,
-                        map_location=device,
-                        **model_params,
-                    )
-                except RuntimeError:
-                    raise RuntimeError(
-                        "Weights file incompatible with the current version of PepGo."
-                    )
+            logger.info(f"[predict] loaded checkpoint (ckpt_mode={ckpt_mode})")
 
-        return loaded_model
+        else:
+            raise ValueError(f"The mode must be one of pretrain/train/finetune/predict, got {mode!r}")
+
+        return init_model
 
     def _get_strategy(self) -> Union[str, DDPStrategy]:
         """Get the strategy for the Trainer.

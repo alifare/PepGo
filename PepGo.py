@@ -14,7 +14,8 @@ from model.model import MODEL
 
 def main():
     parser = argparse.ArgumentParser(description="PepGo for de novo peptide sequencing")
-    subparsers = parser.add_subparsers(dest="command", help="Available sub-commands")
+    subparsers = parser.add_subparsers(dest="command", required=True, help="Available sub-commands")
+    supported_commands = ['pretrain', 'finetune', 'train', 'predict', 'mgfconvert']
 
     #Global arguments
     current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -43,9 +44,20 @@ def main():
     pretrain = subparsers.add_parser('pretrain', help='Pretraining a Transformer encoder')
     pretrain.add_argument('-T', '--Transformers', type=str, dest='Transformers',default='ckpt',
                         help="Directory to save a Transformer encoder model(./ckpt)")
+    pretrain.add_argument('-r', '--resume_from', type=str, dest='resume_from', default=None, help='The pretrained model checkpoint file (.ckpt) used for resuming pretraining.')
     pretrain.add_argument('-t', '--pretrain', type=str, dest='pretrain',default=None, help="Spec file for pre-training")
     pretrain.add_argument('-v', '--prevalid', type=str, dest='prevalid',default=None, help="Spec file for pre-validation")
     pretrain.add_argument('-e', '--encoder', type=str, dest='encoder',default=None, help="The encoder for spectra")
+
+    #Finetue arguments
+    finetune = subparsers.add_parser('finetune', help='Fine-tuning Transformer models after pre-training')
+    finetune.add_argument('-T', '--Transformers', type=str, dest='Transformers',default='ckpt',
+                        help="Directory to save two Transformer models(./ckpt)")
+    finetune.add_argument('-t', '--train', type=str, dest='train',default=None, help="Spec file for training in the fine-tune step")
+    finetune.add_argument('-v', '--valid', type=str, dest='valid',default=None, help="Spec file for validation in the fine-tune step")
+    finetune.add_argument('-p', '--pretrained', type=str, dest='pretrained',default=None, help="The pretrained model checkpoint file (.ckpt) used for fine-tuning.")
+    finetune.add_argument('-e', '--encoder', type=str, dest='encoder', default=None, help="The encoder for spectra")
+
 
     #Train arguments
     train = subparsers.add_parser('train', help='Training Transformer models')
@@ -54,9 +66,8 @@ def main():
                         help="Directory to save two Transformer models(./ckpt)")
     train.add_argument('-t', '--train', type=str, dest='train',default=None, help="Spec file for training")
     train.add_argument('-v', '--valid', type=str, dest='valid',default=None, help="Spec file for validation")
-    train.add_argument('-p', '--pretrained', type=str, dest='pretrained',default=None, help="The pretrained model checkpoint file (.ckpt) used for fine-tuning.")
-    train.add_argument('-n', '--model_N', type=str, dest='model_N',default=None, help="The trained N_model checkpoint file (.ckpt) used for resuming training.")
-    train.add_argument('-c', '--model_C', type=str, dest='model_C',default=None, help="The trained C_model checkpoint file (.ckpt) used for resuming training.")
+    train.add_argument('-n', '--resume_from_N', type=str, dest='resume_from_N', default=None, help='The trained N_model checkpoint file (.ckpt) used for resuming training.')
+    train.add_argument('-c', '--resume_from_C', type=str, dest='resume_from_C', default=None, help='The trained C_model checkpoint file (.ckpt) used for resuming training.')
     train.add_argument('-e', '--encoder', type=str, dest='encoder', default=None, help="The encoder for spectra")
 
     #Predict arguments
@@ -139,23 +150,24 @@ def main():
         mgf_converter.convert_mgf_to_InstaNovo(args.input)
         '''
 
-    if(args.command == "pretrain"):
+    elif(args.command == "pretrain"):
         model.initialize_models(mode='pretrain', encoder=args.encoder, models_dir=args.Transformers, prescan_spec=args.pretrain)
-        model.pretrain(pretrain_spec=args.pretrain, prevalid_spec=args.prevalid)
+        model.pretrain(pretrain_spec=args.pretrain, prevalid_spec=args.prevalid, resume_from=args.resume_from)
+    elif(args.command == "finetune"):
+        model.initialize_models(mode='finetune', encoder=args.encoder, models_dir=args.Transformers, prescan_spec=args.train, pretrained_ckpt=args.pretrained)
+        model.train(train_spec=args.train, valid_spec=args.valid)
     elif(args.command == "train"):
-        #print(args.encoder)
-        #sys.exit()
         model.initialize_models(mode='train', encoder=args.encoder, models_dir=args.Transformers, prescan_spec=args.train)
-        model.train(train_spec=args.train, valid_spec=args.valid, pretrained_ckpt=args.pretrained)
+        model.train(train_spec=args.train, valid_spec=args.valid, resume_from_N=args.resume_from_N, resume_from_C=args.resume_from_C)
     elif(args.command == "predict"):
         start=time.time()
         model.initialize_models(mode='predict', encoder=args.encoder, models_dir=args.Transformers)
         model.predict(args.input, args.output)
         end=time.time()
-        print('Total_time_consumed in prediction:',end=':')
+        print('Total_time_consumed in prediction',end=':')
         print(end-start)
     else:
-        pass
+        raise ValueError(f"Unkown command: {args.command!r}, only support: {supported_commands}")
 
 def read_configs(config_file):
     with open(config_file, 'r') as f:

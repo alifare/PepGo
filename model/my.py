@@ -15,6 +15,9 @@ import torch.nn.functional as F
 from .ModelMixin import ModelMixin
 from .utils import UTILS
 
+import logging
+logger = logging.getLogger("PepGo")
+
 
 #-------------------------Classes for sharing-------------------------
 
@@ -173,97 +176,225 @@ class FeedForward(nn.Module):
 class PrecursorEncoder(nn.Module):
     """
     唯一的 precursor 编码入口
-    Shared conditioning encoder
+    Shared conditioning encoder（shared bottom + task-specific heads）
+
+    架构：
+        precursor (mass, charge)
+              │
+              ▼
+        ┌─────────────────────────────────────────┐
+        │  shared bottom（两个下游任务共享参数）    │
+        │  mass_proj → mass_norm                  │
+        │  charge_encoder → charge_norm           │
+        │  → h_base: (b, 2d)                      │
+        └─────────────────────────────────────────┘
+              │
+       ┌──────┴──────┐
+       ▼             ▼
+  spectrum_head   peptide_head
+  (AdaLN 调制)    (Decoder global token)
+
+    ============================================================================
+    设计依据与文献
+    ============================================================================
+    核心动机：precursor（mass, charge）是谱图峰与肽段序列的共同物理上游。
+    若两个下游任务各自独立编码 precursor，等于让同一份物理信息在两个表示
+    空间里被重新发现——信息上冗余，优化上可能得到彼此不一致的 precursor
+    表示。Shared bottom 让 precursor 只被编码一次，两个下游从同一 `h_base`
+    出发，再各自特化。
+
+    1. Shared-Bottom / Hard Parameter Sharing 的原始出处
+       - Rich Caruana, "Multitask Learning",
+         Machine Learning, 28(1): 41-75, 1997.
+         核心主张：多个任务并行学习并共享底层表示，一个任务学到的内容
+         可以帮助其他任务学得更好。本文是"共享底层 + 任务特定头"结构的
+         原始来源，也是本实现的直接依据。
+
+    2. "Hard Parameter Sharing" 这一术语的系统归纳
+       - Sebastian Ruder, "An Overview of Multi-Task Learning in Deep
+         Neural Networks", arXiv:1706.05137, 2017.
+         将"共享底层隐藏层 + 各任务独立输出头"归纳为 hard parameter
+         sharing，并讨论了其过拟合风险低但易受任务冲突影响的两面性。
+
+    3. Shared-Bottom 的已知缺陷：任务冲突 / 跷跷板现象
+       - Jiaqi Ma et al., "Modeling Task Relationships in Multi-task
+         Learning with Multi-gate Mixture-of-Experts",
+         KDD 2018.
+         指出单一 shared bottom 在任务相关性弱时会被强任务主导。
+       - Hongyan Tang et al., "Progressive Layered Extraction (PLE):
+         A Novel Multi-Task Learning (MTL) Model for Personalized
+         Recommendations", RecSys 2020 (Best Long Paper).
+         显式分离共享组件与任务特定组件以缓解跷跷板现象。
+       对本实现的含义：mz 重建 loss（12000 类）与 peptide CE（~30 类）
+       梯度尺度差异大，shared bottom 会被 mz loss 主导。实践上应在监督
+       阶段冻结 shared bottom，只训练 peptide_head（见下方 forward_peptide
+       的注释）。
+
+    4. 生物信息学中的同构应用
+       - "Multi-task bioassay pre-training for protein-ligand binding affinity prediction",
+         Briefings in Bioinformatics, 2024.
+         采用 shared-bottom（hard parameter sharing）：所有任务共享同一底层编码器，上层保留多个任务特定预测头。
+         与本场景同构——共享的 precursor 底层 → AdaLN 调制 / global token 两个下游。
+     ============================================================================
     """
-    def __init__(self, configs):
+
+    def __init__(self, configs=None):
         super().__init__()
         self._utils = UTILS()
-        # precursor mass 用 DreaMS 的 FourierFeatures 编码
-        # 注意：num_freqs 和峰保持一致是为了代码对称；
-        # 从信息量角度，前体用 512 也够，但保持一致更易维护。
 
         self.d_model = configs.get('d_model', 512)
         self.max_charge = configs.get('max_charge', 10)
 
-        self.strategy = configs.get('fourier_strategy','voronov_power')  # 和峰一致
+        self.strategy = configs.get('fourier_strategy', 'voronov_power')
         self.precursor_mass_fourier_num_freqs = configs.get('precursor_mass_fourier_num_freqs', 128)
         self.precursor_mass_fourier_power = configs.get('precursor_mass_fourier_power', 0.5)
         self.fourier_trainable = configs.get('fourier_trainable', False)
-        self.funcs = 'both'  # 和峰一致
+        self.funcs = 'both'
 
         self.precursor_min_mass = configs.get('precursor_min_mass', 0.1)
         self.precursor_max_mass = configs.get('precursor_max_mass', 6000.0)
 
         self.precursor_mass_fourier = FourierFeatures(
-            strategy=self.strategy,  # 和峰一致
-            x_min=self.precursor_min_mass,  # 分辨率：能分辨 0.1 Da 的差异
-            x_max=self.precursor_max_mass,  # 覆盖范围：最大母离子质量
+            strategy=self.strategy,
+            x_min=self.precursor_min_mass,
+            x_max=self.precursor_max_mass,
             num_freqs=self.precursor_mass_fourier_num_freqs,
-            fourier_power=self.precursor_mass_fourier_power, # 对数均匀，粗粒度条件
+            fourier_power=self.precursor_mass_fourier_power,
             trainable=self.fourier_trainable,
-            funcs=self.funcs  # 和峰一致
+            funcs=self.funcs
         )
-        #print(self.precursor_mass_fourier)
-        #sys.exit()
-        # ---- mass 编码：Fourier + 归一化原始值 ----
+
+        # ==================== shared bottom ====================
+        # 两个下游任务共享这部分参数：precursor 信息只在这里被编码一次。
+        #
+        # 这是 Caruana (1997) "Multitask Learning" 的 hard parameter sharing
+        # 结构（术语见 Ruder 2017, arXiv:1706.05137）：多个任务共享底层隐藏
+        # 层，上层各自特化。
+        #
+        # 注意：mz loss（12000 类）与 peptide loss（~30 类）梯度尺度差异大，
+        # shared bottom 会被 mz loss 主导（MMoE, KDD 2018; PLE, RecSys 2020
+        # 讨论的任务冲突/跷跷板现象）。监督阶段建议冻结此部分，只训
+        # peptide_head，详见 forward_peptide 的注释。
         self.mass_proj = torch.nn.Linear(self.precursor_mass_fourier.num_features(), self.d_model)
         self.mass_norm = torch.nn.LayerNorm(self.d_model)
-
-        # ---- charge 编码：Embedding（含「电荷未知」(即charge=0) 的情况）→ LN ----
         self.charge_encoder = torch.nn.Embedding(self.max_charge + 1, self.d_model)
         self.charge_norm = torch.nn.LayerNorm(self.d_model)
 
-        # ---------- 融合 ----------
-        self.cond_fuse = torch.nn.Sequential(
+        # ==================== task-specific heads ====================
+        # spectrum_head：给 AdaLN 生成 (γ, β) 调制信号。
+        #
+        # 注意：这里不要零初始化最后一层！
+        # ada_lns 的零初始化已经提供了恒等起点（DiT adaLN-Zero:
+        # Peebles & Xie, "Scalable Diffusion Models with Transformers",
+        # ICCV 2023, arXiv:2212.09748）；若这里再零初始化，则 cond_embed ≡ 0，
+        #   ∂L/∂W_ada       = ∂L/∂γ · cond_embedᵀ = 0
+        #   ∂L/∂cond_embed  = ∂L/∂γ · W_adaᵀ       = 0
+        # 形成双向死锁，条件通路永远启动不了（本项目已踩过此坑）。
+        self.spectrum_head = torch.nn.Sequential(
             torch.nn.Linear(2 * self.d_model, 2 * self.d_model),
             torch.nn.GELU(),
             torch.nn.Linear(2 * self.d_model, self.d_model),
         )
-        torch.nn.init.zeros_(self.cond_fuse[-1].weight)
-        torch.nn.init.zeros_(self.cond_fuse[-1].bias)
 
-    def num_features(self):
-        return 1
+        # peptide_head：给 TransformerDecoder 生成 global token。
+        #
+        # 尾部必须 LayerNorm：
+        #   - 与 token_encoder 输出、positional_encoder 输出同量级（std ≈ 1）
+        #   - 避免 global token（位置 0）主导 decoder 的 self-attention
+        #   - 单独一个 LN 让 peptide 端量级不受 spectrum 端训练动态影响
+        #     （对应 Ruder 2017 中 hard sharing 下任务输出尺度需各自稳定的
+        #      讨论；也对应 MMoE/PLE 把任务特定塔独立出来的动机）
+        self.peptide_head = torch.nn.Sequential(
+            torch.nn.Linear(2 * self.d_model, self.d_model),
+            torch.nn.GELU(),
+            torch.nn.Linear(self.d_model, self.d_model),
+            torch.nn.LayerNorm(self.d_model),
+        )
 
-    def forward(self, precursors_mass, precursors_charge):
+        #Debugging===========================================================================
+        # 旧版 PeptideDecoder 里的 mass_encoder / charge_encoder 搬到这里
+        self.charge_encoder_casanovo = torch.nn.Embedding(self.max_charge, self.d_model)
+        self.mass_encoder_casanovo = FloatEncoder(self.d_model)
+        #Debugging===========================================================================
+
+    # ---------- 共享底层 ----------
+    def encode_base(self, precursors_mass, precursors_charge):
+        """
+        两个下游任务共享的 precursor 表示（Caruana 1997 的 shared bottom）。
+
+        :param precursors_mass:   (b,) 或 (b, 1)，前体质量
+        :param precursors_charge: (b,) 或 (b, 1)，前体电荷（0 表示未知）
+        :return: h_base (b, 2d)，mass 与 charge 的拼接表示
+        """
         # 统一形状为 (b,)
-        #self._utils.parse_var(precursors_mass,'a')
-        #self._utils.parse_var(precursors_charge,'a')
         precursors_mass = precursors_mass.flatten()
         precursors_charge = precursors_charge.flatten()
-        #self._utils.parse_var(precursors_mass,'b')
-        #self._utils.parse_var(precursors_charge,'b')
 
-        # ---------- mass 编码 ----------
+        # ---- mass 编码 ----
         mass_clamped = precursors_mass.clamp(self.precursor_min_mass, self.precursor_max_mass)
-        #self._utils.parse_var(mass_clamped,'a')
-        #self._utils.parse_var(mass_clamped[..., None],'b')
-        mass_fourier = self.precursor_mass_fourier(mass_clamped[..., None]) # (b, 1, F)
-        #self._utils.parse_var(mass_fourier,'c')
-        #self._utils.parse_var(self.mass_proj(mass_fourier),'d')
-        #self._utils.parse_var(self.mass_norm(self.mass_proj(mass_fourier)),'e')
+        mass_fourier = self.precursor_mass_fourier(mass_clamped[..., None])   # (b, 1, F)
+        masses = self.mass_norm(self.mass_proj(mass_fourier)).squeeze(1)      # (b, d)
 
-        masses = self.mass_norm(self.mass_proj(mass_fourier)) # (b, d)
-        #self._utils.parse_var(masses, 'f')
-
-        # ---------- charge 编码 ----------
+        # ---- charge 编码 ----
+        # charge=0 表示"未知电荷"，clamp 保证 embedding 索引合法 (0..max_charge)
         charge_idx = precursors_charge.int().clamp(min=0, max=self.max_charge)
-        #self._utils.parse_var(charge_idx,'a')
-        charges = self.charge_norm(self.charge_encoder(charge_idx)) # (b, d)
-        #self._utils.parse_var(self.charge_encoder(charge_idx),'b')
-        #self._utils.parse_var(charges,'c')
+        charges = self.charge_norm(self.charge_encoder(charge_idx))           # (b, d)
 
-        # ---------- 融合 ----------
+        # ---- 拼接 ----
+        h_base = torch.cat([masses, charges], dim=-1)                         # (b, 2d)
+        return h_base
 
+    # ---------- 下游 head ----------
+    def forward_spectrum(self, precursors_mass, precursors_charge):
+        """
+        spectrum 分支：生成 AdaLN 调制条件。
 
-        cond = torch.cat([masses, charges], dim=-1)  # (b, 2d)
-        cond_embed = self.cond_fuse(cond).unsqueeze(1)  # (b, 1, d)
-        #self._utils.parse_var(cond,'e')
-        #self._utils.parse_var(cond_embed,'f')
+        对应 shared bottom 结构的第一个任务塔（Ruder 2017 的
+        "task-specific tower"），输出 (b, 1, d) 供 TransformerEncoder
+        的 AdaLN 使用。
 
-        #sys.exit()
+        :return: cond_embed (b, 1, d)
+        """
+        h_base = self.encode_base(precursors_mass, precursors_charge)
+        return self.spectrum_head(h_base).unsqueeze(1)   # (b, 1, d)
 
-        return cond_embed
+    def forward_peptide(self, precursors_mass, precursors_charge):
+        """
+        peptide 分支：生成 TransformerDecoder 的 global token。
+
+        对应 shared bottom 结构的第二个任务塔，输出 (b, d)，与
+        token_encoder 输出同量级。
+
+        训练策略说明（对应 MMoE, KDD 2018 与 PLE, RecSys 2020 指出的
+        任务冲突问题）：
+        - 预训练阶段：仅 mz loss 驱动 shared bottom，peptide 分支不参与。
+        - 监督阶段：可以冻结 shared bottom（对mass_proj / charge_encoder等使用requires_grad=False），
+        只训练 peptide_head 与 decoder，避免 mz loss 的梯度主导 precursor 表示、损害其物理一致性。
+        若确需联合训练，可对 peptide 分支梯度做缩放，或在 shared bottom
+        之后引入门控（MMoE）以缓解 seesaw 现象。
+
+        :return: global_token (b, 1, d)，已 unsqueeze 便于直接拼接到 token 序列前端
+        """
+        h_base = self.encode_base(precursors_mass, precursors_charge)
+        return self.peptide_head(h_base).unsqueeze(1)   # (b, 1, d)
+
+    #Debugging===========================================================================
+    def forward_peptide_casanovo(self, precursors_mass, precursors_charge):
+        """
+        peptide 分支：恢复旧版 PeptideDecoder 内部的 global token 生成。
+        不走 peptide_head。
+        """
+        masses = self.mass_encoder_casanovo(precursors_mass[:, None]).squeeze(1)
+        charges = self.charge_encoder_casanovo(precursors_charge.int() - 1)
+        global_token = masses + charges
+
+        return global_token  # (b, 1, d)，norm ~ 600
+    #Debugging===========================================================================
+
+    def forward(self, precursors_mass, precursors_charge):
+        raise NotImplementedError(
+            "Use forward_spectrum() or forward_peptide() explicitly."
+        )
 
 class PeakEncoder(nn.Module):
     def __init__(self, configs):
@@ -327,10 +458,6 @@ class PeakEncoder(nn.Module):
         self.peak_feedforward_depth = configs.get('peak_feedforward_depth', 5)
         self.ff_bias = configs.get('ff_bias', True)
 
-        #self._utils.parse_var(self.fourier_mz.num_features(), 'self.fourier_mz.num_features()')
-        #self._utils.parse_var(self.peak_feedforward_hidden_dim, 'self.peak_feedforward_hidden_dim')
-        #self._utils.parse_var(self.peak_feedforward_depth, 'self.peak_feedforward_depth')
-
         # FFN 将傅里叶特征映射到 self.d_model
         self.ff_fourier_mz = FeedForward(
             in_dim = self.fourier_mz.num_features(),
@@ -350,17 +477,15 @@ class PeakEncoder(nn.Module):
             dropout = self.dropout,
             bias = self.ff_bias
         )
-        #sys.exit()
 
     def num_features(self):
         return self.ff_fourier_mz.out_dim, self.ff_fourier_intensity.out_dim
 
     def forward(self, X: torch.Tensor):
-        # self._utils.parse_var(X)
         mz = X[..., [0]]
         intensity = X[..., [1]]
         mz_fourier = self.fourier_mz(mz)
-        echo_fourier = self.fourier_echo(mz)
+        echo_fourier = self.fourier_echo(mz) if self.use_echo else None
         intensity_fourier = self.fourier_intensity(intensity)
 
         mz_fourier_ff = self.ff_fourier_mz(mz_fourier)
@@ -368,14 +493,10 @@ class PeakEncoder(nn.Module):
 
         padding_mask = (mz == 0).squeeze(-1)
 
-        echoes = None
-        if self.use_echo:
-            echoes = echo_fourier.unsqueeze(2) - echo_fourier.unsqueeze(1)
-
-        return mz_fourier_ff, intensity_fourier_ff, padding_mask, echoes
+        return mz_fourier_ff, intensity_fourier_ff, padding_mask, echo_fourier
 
 class PeakDecoder(torch.nn.Module):
-    def __init__(self, configs):
+    def __init__(self, configs=None):
         super().__init__()
         self.peak_max_mz = configs.get('peak_max_mz', 6000.0)
         self.bin_size = configs.get('hot_mz_bin_size', 0.05)
@@ -383,6 +504,7 @@ class PeakDecoder(torch.nn.Module):
 
         self.d_model = configs.get('d_model', 512)
         self.dropout = configs.get('dropout', 0.1)
+
 
         # ========== 预训练输出头 ==========
         # m/z 预测头（分类）
@@ -434,7 +556,7 @@ class PeakDecoder(torch.nn.Module):
         return self.ff_out(x)
 
 class SpectrumEncoder(nn.Module):
-    def __init__(self, configs = None, pretrain_mode=False):
+    def __init__(self, configs = None):
         super().__init__()
         if configs is None:
             raise ValueError("configs must be provided")
@@ -442,45 +564,31 @@ class SpectrumEncoder(nn.Module):
             raise ValueError("configs must be a dict")
 
         self._utils = UTILS()
-        self._pretrain_mode = pretrain_mode
-        self.focal_loss_gamma = configs.get('focal_loss_gamma', 5)
 
         self.dim_feedforward = configs.get('dim_feedforward')
-
-        self.precursor_encoder = PrecursorEncoder(configs)
         self.peak_encoder = PeakEncoder(configs)
-        self.peak_decoder = None
-        if(self._pretrain_mode):
-            self.peak_decoder = PeakDecoder(configs)
         self.transformer_encoder = TransformerEncoder(configs)
-
-        # 损失函数
-        self.mz_masking_loss = FocalLoss(gamma=self.focal_loss_gamma, return_softmax_out=True)
 
     def forward(
             self,
             spectra: torch.Tensor,
-            precursors_mass,
-            precursors_charge,
-            precursors_mz,
+            spectrum_cond,
             *args: torch.Tensor,
             mask: torch.Tensor | None = None,
             **kwargs: dict,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Encode the precursor
-        precursor_cond = self.precursor_encoder(precursors_mass, precursors_charge)
         # Encode the peaks
-        mz_encoded, intensity_encoded, padding_mask, echoes = self.peak_encoder(spectra)
+        mz_encoded, intensity_encoded, padding_mask, echo_fourier = self.peak_encoder(spectra)
 
         out = self.transformer_encoder(
-            precursor_cond,
+            spectrum_cond,
             mz_encoded,
             intensity_encoded,
             padding_mask,
-            echoes
+            echo_fourier
         )
 
-        return out, padding_mask, echoes
+        return out, padding_mask, echo_fourier
 
 class TransformerEncoder(nn.Module):
     """Self-attention Transformer Encoder"""
@@ -546,7 +654,7 @@ class TransformerEncoder(nn.Module):
     def gradient_checkpointing_enable(self):
         self._gradient_checkpointing = True
 
-    def _layer_forward(self, i, x, src_mask, echoes, cond_embed=None):
+    def _layer_forward(self, i, x, src_mask, echo_fourier, spectrum_cond=None):
         pre_norm = self.pre_norm
         post_norm = not pre_norm
         att = self.atts[i]
@@ -555,12 +663,12 @@ class TransformerEncoder(nn.Module):
         ff_scale = self.scales[2 * i + 1]
 
         # 本层的 γ/β
-        if cond_embed is not None:
+        if spectrum_cond is not None:
             # AdaLN: h = LN(x) * (1 + γ) + β
             # Refs: DiT (Peebles & Xie, ICCV 2023, arXiv:2212.09748);
             #       FiLM (Perez et al., AAAI 2018, arXiv:1709.07871);
             #       StyleGAN AdaIN (Karras et al., CVPR 2019)
-            gamma1, beta1, gamma2, beta2 = self.ada_lns[i](cond_embed).chunk(4, dim=-1)
+            gamma1, beta1, gamma2, beta2 = self.ada_lns[i](spectrum_cond).chunk(4, dim=-1)
         else:
             gamma1 = beta1 = gamma2 = beta2 = None
 
@@ -569,7 +677,7 @@ class TransformerEncoder(nn.Module):
         h = att_scale(x) if pre_norm else x
         if gamma1 is not None:
             h = h * (1 + gamma1) + beta1
-        h, _ = att(q=h, k=h, v=h, mask=src_mask, echoes=echoes)
+        h, _ = att(q=h, k=h, v=h, mask=src_mask, echo_fourier=echo_fourier)
         x = residual + F.dropout(h, p=self.dropout, training=self.training)
         x = att_scale(x) if post_norm else x
 
@@ -583,22 +691,20 @@ class TransformerEncoder(nn.Module):
         x = ff_scale(x) if post_norm else x
         return x
 
-    def forward(self, precursor_cond, mz_encoded, intensity_encoded, padding_mask, echoes):
+    def forward(self, spectrum_cond, mz_encoded, intensity_encoded, padding_mask, echo_fourier):
         peaks_encoded = torch.cat([mz_encoded, intensity_encoded], dim=-1)
         peaks = self.peak_combiner(peaks_encoded)
-
-        cond_embed = precursor_cond
         src_mask = padding_mask
 
         x = F.dropout(peaks, p=self.dropout, training=self.training)
         for i in range(self.n_layers):
             if self._gradient_checkpointing and self.training:
                 x = torch.utils.checkpoint.checkpoint(
-                    self._layer_forward, i, x, src_mask, echoes, cond_embed,
+                    self._layer_forward, i, x, src_mask, echo_fourier, spectrum_cond,
                     use_reentrant=False,
                 )
             else:
-                x = self._layer_forward(i, x, src_mask, echoes, cond_embed)
+                x = self._layer_forward(i, x, src_mask, echo_fourier, spectrum_cond)
 
         x = self.scales[-1](x) if self.pre_norm else x
         return x
@@ -670,12 +776,6 @@ class FocalLoss(nn.Module):
             # log_softmax 数值稳定：内部减 max，不产生 -inf
             log_p = F.log_softmax(inputs, dim=-1)               # (..., C)
             target_idx = torch.argmax(targets, dim=-1)          # (...)
-
-            #self._utils.parse_var(inputs)
-            #self._utils.parse_var(log_p)
-            #self._utils.parse_var(targets)
-            #self._utils.parse_var(target_idx)
-            #sys.exit()
             # gather 一次拿到 target 类的 log 概率（在 log 域稳定），
             # 直接取负号即为 cross-entropy；比 `nll_loss(transpose(...))`
             # 对任意维度输入都更鲁棒，且下面 focal term 复用同一 `log_p_t`
@@ -683,25 +783,15 @@ class FocalLoss(nn.Module):
             log_p_t = log_p.gather(-1, target_idx.unsqueeze(-1)).squeeze(-1)  # (...)
             loss = -log_p_t                                                  # (...)
 
-            #self._utils.parse_var(target_idx.unsqueeze(-1),'target_idx.unsqueeze(-1)')
-            #self._utils.parse_var(log_p.gather(-1, target_idx.unsqueeze(-1)), 'log_p.gather(-1, target_idx.unsqueeze(-1))')
-            #self._utils.parse_var(log_p_t)
-
             if self.gamma > 0:
                 p_t = log_p_t.exp()
                 #self._utils.parse_var(p_t)
                 # clamp 防御 p_t 因浮点误差微 > 1
                 fl_term = (1.0 - p_t).clamp(min=0.0) ** self.gamma
-                #self._utils.parse_var((1.0 - p_t).clamp(min=0.0),'(1.0 - p_t).clamp(min=0.0)')
-                #self._utils.parse_var(self.gamma,'self.gamma')
-                #self._utils.parse_var(fl_term)
+
                 # 沿用原 Lin et al. 的 "reweighting" 语义：focal 权重不参与梯度，
                 # 只放大难样本的 CE 梯度（与 binary 分支的 `fl_term.detach()` 一致）。
-                #self._utils.parse_var(loss,'a')
                 loss = fl_term.detach() * loss
-                #self._utils.parse_var(loss,'b')
-
-            #sys.exit()
 
             if mask is not None:
                 loss = loss * mask
@@ -769,6 +859,8 @@ class MultiheadAttention(nn.Module):
             self.biases = torch.nn.Parameter(torch.Tensor(4 * self.d_model))
 
         if(self.d_echo_params and self.mhatype=='regular'):
+            expected = 2 * configs.get('echo_fourier_num_freqs', 64)  # funcs='both' 时为 2×
+            assert self.d_echo_params == expected, f"d_echo_params ({self.d_echo_params}) must equal echo_fourier feature dim ({expected})"
             self.lin_echo = nn.Linear(self.d_echo_params, self.n_heads, bias=False)
 
         # initializing
@@ -785,7 +877,7 @@ class MultiheadAttention(nn.Module):
             self.additive_v = torch.nn.Parameter(torch.Tensor(self.n_heads, self.head_dim))
             nn.init.normal_(self.additive_v, mean=mean, std=std)
 
-    def forward(self, q, k, v, mask, echoes=None, do_proj_qkv=True):
+    def forward(self, q, k, v, mask, echo_fourier=None, do_proj_qkv=True):
         """
         TODO: document shapes.
 
@@ -821,21 +913,20 @@ class MultiheadAttention(nn.Module):
             raise NotImplementedError(f'"{self.attn_mech}" attention mechanism is not implemented.')
         att_weights = att_weights * self.scale
 
-        if echoes is not None:
+        if echo_fourier is not None:
             if self.mhatype == 'ref':
                 raise ValueError("ref attention should not receive echoes")
             if self.d_echo_params:
-                # (bs, n, n, dists_d) -> (bs, n, n, n_heads) -> (bs, n_heads, n, n) = A.shape
-                att_bias = self.lin_echo(echoes).permute(0, 3, 1, 2)
+                p = self.lin_echo(echo_fourier).permute(0, 2, 1)  # (b, n_heads, n)
+                att_bias = p.unsqueeze(-1) - p.unsqueeze(-2)  # (b, n_heads, n, n) 广播
             else:
-                # (bs, n, n, dists_d) -> (bs, 1, n, n) broadcastable with A
-                d_echo = echoes.shape[-1]
-                att_bias = echoes.sum(dim=-1).unsqueeze(1)
-                att_bias = att_bias / (d_echo ** 0.5)
+                s = echo_fourier.sum(-1) / (echo_fourier.shape[-1] ** 0.5)  # (b, n)
+                att_bias = s.unsqueeze(1).unsqueeze(-1) - s.unsqueeze(1).unsqueeze(-2)
+
             att_weights = att_weights + att_bias
 
         if mask is not None:
-            att_weights.masked_fill_(mask.unsqueeze(1).unsqueeze(-1), -1e9)
+            att_weights.masked_fill_(mask.unsqueeze(1).unsqueeze(2), -1e9)
 
         att_weights = F.softmax(att_weights, dim=-1)
         att_weights = F.dropout(att_weights, p=self.dropout, training=self.training)
@@ -992,19 +1083,19 @@ class PositionalEncoder(FloatEncoder):
 class PeptideDecoder(ModelMixin):
     def __init__(
             self,
-            configs,
+            configs=None,
             n_tokens: int = None,
             padding_int: int  = None,
             positional_encoder: PositionalEncoder | bool = True
     ) -> None:
         """Initialize a PeptideDecoder."""
         super().__init__()
+        self._utils = UTILS()
         self.d_model = configs.get('d_model', 512)
         self.n_heads = configs.get('n_heads', 8)
         self.dim_feedforward = configs.get('dim_feedforward', 1024)
         self.n_layers = configs.get('n_layers', 9)
         self.dropout = configs.get('dropout', 0.0)
-        self.max_charge = configs.get('max_charge', 10)
 
         if (isinstance(n_tokens, int) and isinstance(padding_int, int)):
             self.n_tokens = n_tokens
@@ -1039,9 +1130,6 @@ class PeptideDecoder(ModelMixin):
             num_layers=self.n_layers,
         )
 
-        self.charge_encoder = torch.nn.Embedding(self.max_charge, self.d_model)
-        self.mass_encoder = FloatEncoder(self.d_model)
-
         self.final = torch.nn.Linear(
             self.d_model, self.token_encoder.num_embeddings
         )
@@ -1054,7 +1142,7 @@ class PeptideDecoder(ModelMixin):
             memory_key_padding_mask: torch.Tensor | None = None,
             memory_mask: torch.Tensor | None = None,
             tgt_mask: torch.Tensor | None = None,
-            precursors: torch.Tensor | None = None,
+            global_token: torch.Tensor | None = None,
             **kwargs,
     ) -> torch.Tensor:
         """Embed a collection of sequences.
@@ -1099,15 +1187,20 @@ class PeptideDecoder(ModelMixin):
         if tokens is None:
             tokens = torch.tensor([[]]).to(self.device)
 
+        '''
+        assert global_token is not None, "PeptideDecoder.embed: global_token must be provided"
+
+        if tokens is None:
+            tokens = torch.empty(
+                global_token.shape[0], 0,  # ← 从 global_token 推断 batch
+                dtype=torch.long,
+                device=self.device,
+            )
+        '''
+
         # Encode everything:
         encoded = self.token_encoder(tokens)
-
-        # Add the global token
-        masses = self.mass_encoder(precursors[:, None, 0]).squeeze(1)
-        charges = self.charge_encoder(precursors[:, 1].int() - 1)
-        global_token = masses + charges
-
-        encoded = torch.cat([global_token[:, None, :], encoded], dim=1)
+        encoded = torch.cat([global_token, encoded], dim=1)
 
         # Create the padding mask:
         tgt_key_padding_mask = encoded.sum(axis=2) == 0
@@ -1138,7 +1231,7 @@ class PeptideDecoder(ModelMixin):
             memory_key_padding_mask: torch.Tensor | None = None,
             memory_mask: torch.Tensor | None = None,
             tgt_mask: torch.Tensor | None = None,
-            precursors: torch.Tensor | None = None,
+            global_token: torch.Tensor | None = None,
             **kwargs,
     ) -> torch.Tensor:
         """Decode a collection of sequences.
@@ -1184,7 +1277,7 @@ class PeptideDecoder(ModelMixin):
             memory_key_padding_mask=memory_key_padding_mask,
             memory_mask=memory_mask,
             tgt_mask=tgt_mask,
-            precursors=precursors,
+            global_token=global_token,
             **kwargs,
         )
         return self.final(emb)
@@ -1195,6 +1288,7 @@ class PeptideTokenizer():
         self.start_token = start_token
         self.stop_token = stop_token
         self.replace_isoleucine_and_leucine_with_X = replace_isoleucine_and_leucine_with_X
+        self._utils = UTILS()
 
         if self.replace_isoleucine_and_leucine_with_X:
             self.residues["X"] = self.residues["I"] if ("I" in self.residues) else self.residues["L"]
@@ -1243,7 +1337,8 @@ class PeptideTokenizer():
         try:
             out = []
             for seq in sequences:
-                tokens = seq
+                tokens = list(seq)
+
                 if add_start and tokens[0] != self.start_token:
                     tokens.insert(0, self.start_token)
 
