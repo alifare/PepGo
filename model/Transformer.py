@@ -13,11 +13,7 @@ import lightning.pytorch as pl
 from .utils import UTILS
 from pprint import pprint
 
-import inspect
-
-
-
-import dreams.utils.spectra as su
+from .deepEcho import PrecursorEncoder, SpectrumEncoder, PeakDecoder, PeptideDecoder, PeptideTokenizer, FocalLoss
 
 import numbers
 def get_positive_int(configs, key, default=None):
@@ -33,7 +29,7 @@ def get_positive_int(configs, key, default=None):
     return int(raw)
 
 class Transformer(pl.LightningModule):
-    def __init__(self, configs=None, meta=None, mode=None, encoder=None):
+    def __init__(self, configs=None, meta=None, mode=None):
         super().__init__()
         self.save_hyperparameters()
 
@@ -43,86 +39,45 @@ class Transformer(pl.LightningModule):
         self._mass_dict = self._meta.mass_dict
         self.residues = self._meta.tokens
         self._mode = mode
-        self._encoder_type = encoder
-        assert self._encoder_type in ('DreaMS', 'Casanovo', 'my'), \
-            f"encoder_type must be 'DreaMS' or 'Casanovo', got {self._encoder_type}"
-        print(f"The encoder type is: {self._encoder_type}")
-
         self._utils = UTILS()
         print(f'Model mode is: {self._mode}')
 
-        Model_configs = self._configs.get('Model',{})
-        Peptide_configs = Model_configs.get('Peptide',{})
+        self.pretrain_learning_rate = self._configs.Model.Pretrain.get('learning_rate')
+        self.pretrain_weight_decay = self._configs.Model.Pretrain.get('weight_decay')
 
-        self.Transformer_configs = Model_configs.get('Transformer',{})
-        self.DreaMS_configs = Model_configs.get('DreaMS', {})
+        self.train_learning_rate = self._configs.Model.Train.get('learning_rate')
+        self.train_weight_decay = self._configs.Model.Train.get('weight_decay')
 
-        BASE = ("Peak", "Precursor", "Peptide", "Transformer")
-        self.current_architecture_configs = {k: v for name in BASE for k, v in (Model_configs.get(name) or {}).items()}
-        self.current_architecture_configs.update({k: v for k, v in (Model_configs.get(encoder) or {}).items() if not k.startswith("_")})
+        self.warmup_iters = self._configs.Model.Basic.get('warmup_iters')
+        self.cosine_schedule_period_iters = self._configs.Model.Basic.get('cosine_schedule_period_iters')
 
-        self.train_batch_size = self.current_architecture_configs.get('train_batch_size')
-        self.valid_batch_size = self.current_architecture_configs.get('valid_batch_size')
-        self.test_batch_size = self.current_architecture_configs.get('test_batch_size')
+        self.max_peptide_len = self._configs.Model.Peptide.get('max_peptide_len')
+        self.max_mz = self._configs.Model.Peak.get('max_mz')
 
-        self.Pretrain_configs = self._configs.get('Model', {}).get('Pretrain', {})
-        self.Trainer_configs = self._configs.get('Model', {}).get('Trainer', {})
-        self.Peak_configs = self._configs.get('Model', {}).get('Peak', {})
-        self.Precursor_configs = self._configs.get('Model', {}).get('Precursor', {})
+        self.focal_loss_gamma = self._configs.Model.Architecture.get('focal_loss_gamma')
 
-        MCTTS_configs = self._configs.get('MCTTS', {})
-        MCTTS_Tree_configs = MCTTS_configs.get('Tree',{})
-        MCTTS_Delta_configs = MCTTS_configs.get('Delta',{})
+        self.replace_isoleucine_and_leucine_with_X = self._configs.Model.Peptide.get('replace_isoleucine_and_leucine_with_X', False)
+        self.isotope_error_range = tuple(self._configs.MCTTS.Tree.get('isotope_error_range', (0, 1)))
 
-        self.max_peptide_len = Peptide_configs.get('max_peptide_len', 100)
-        self.min_peptide_len = self.Transformer_configs.get('min_peptide_len', 6)
-        self.max_mz = self.Peak_configs.get('max_mz', 2500)
+        self.train_label_smoothing = self._configs.Model.Train.get('train_label_smoothing')
 
-        self.replace_isoleucine_and_leucine_with_X = Peptide_configs.get('replace_isoleucine_and_leucine_with_X', False)
-        self.isotope_error_range = tuple(MCTTS_Tree_configs.get('isotope_error_range', (0, 1)))
-
-        n_log = self.Trainer_configs.get('n_log', 10)
-        train_label_smoothing = self.Trainer_configs.get('train_label_smoothing', 0.01)
-
-        self.warmup_iters = None
-        self.cosine_schedule_period_iters = None
-
-        #self._utils.parse_var(self.current_architecture_configs)
-        #sys.exit()
+        self.freeze_encoder = self._configs.Model.Train.get('freeze_encoder')
 
         # Build the model.
-        self.spectrum_encoder = None
-        if (self._encoder_type == 'Casanovo'):
-            from .Casanovo import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
-            self._utils.parse_var(self.current_architecture_configs)
-            self.spectrum_encoder = SpectrumEncoder(self.current_architecture_configs)
-        elif (self._encoder_type == 'DreaMS'):
-            from .DreaMS import SpectrumEncoder, PeptideDecoder, PeptideTokenizer
-            self.spectrum_encoder = SpectrumEncoder(self.DreaMS_configs)
-        elif (self._encoder_type == 'my'):
-            from .my import PrecursorEncoder, SpectrumEncoder, PeakDecoder, PeptideDecoder, PeptideTokenizer, FocalLoss
-            self.precursor_encoder = PrecursorEncoder(configs=self.current_architecture_configs)
-            self.spectrum_encoder = SpectrumEncoder(configs=self.current_architecture_configs)
-            self.peak_decoder = PeakDecoder(configs=self.current_architecture_configs) if(self._mode=='pretrain') else None
-
-
         self.tokenizer = PeptideTokenizer(
             residues=self._meta.tokens,
             replace_isoleucine_and_leucine_with_X=self.replace_isoleucine_and_leucine_with_X,
             start_token=None,
             stop_token="$"
         )
-
         self.vocab_size = len(self.tokenizer) + 1
 
-        #self._utils.parse_var(self.current_architecture_configs)
-        #sys.exit()
-        #print(dir(self.spectrum_encoder))
-        #print("Attributes:", vars(self.spectrum_encoder))
-        #print("Methods and props:", [m for m in dir(self.spectrum_encoder) if not m.startswith('_')])
+        self.precursor_encoder = PrecursorEncoder(configs=self._configs)
+        self.spectrum_encoder = SpectrumEncoder(configs=self._configs)
+        self.peak_decoder = PeakDecoder(configs=self._configs) if(self._mode=='pretrain') else None
 
         self.peptide_decoder = PeptideDecoder(
-            configs=self.current_architecture_configs,
+            configs=self._configs,
             n_tokens=len(self.tokenizer),
             padding_int=self.tokenizer.padding_int
         )
@@ -131,28 +86,28 @@ class Transformer(pl.LightningModule):
         ignore_index = 0
         self.celoss = torch.nn.CrossEntropyLoss(
             ignore_index=ignore_index,
-            label_smoothing=train_label_smoothing
+            label_smoothing=self.train_label_smoothing
         )
         self.val_celoss = torch.nn.CrossEntropyLoss(ignore_index=ignore_index)
 
         self.mz_masking_loss = FocalLoss(
-            gamma=self.current_architecture_configs.get('focal_loss_gamma', 5),
+            gamma=self.focal_loss_gamma,
             return_softmax_out=True,
         )
 
         self.stop_token = self.tokenizer.stop_int
 
         # Logging.
-        self.n_log = n_log
+        self.n_log = self._configs.Model.Basic.get('n_log')
         self._history = []
 
     @property
     def device(self) -> torch.device:
         return next(self.parameters()).device
 
-    @property
-    def train_sizes(self):
-        return(self.train_batch_size, self.valid_batch_size, self.test_batch_size)
+    #@property
+    #def train_sizes(self):
+    #    return(self.train_batch_size, self.valid_batch_size, self.test_batch_size)
 
     def setup(self, stage: str = None):
         """
@@ -168,8 +123,7 @@ class Transformer(pl.LightningModule):
                 param.requires_grad = False
             logger.info("Pretrain mode: Encoder trainable (masked autoencoding)")
         else:
-            freeze_encoder = self.Trainer_configs.get('freeze_encoder', False)
-            if freeze_encoder:
+            if self.freeze_encoder:
                 for param in self.spectrum_encoder.parameters():
                     param.requires_grad = False
                 logger.info("Finetune mode: Encoder frozen")
@@ -183,19 +137,15 @@ class Transformer(pl.LightningModule):
                 list(self.spectrum_encoder.parameters())
                 + list(self.precursor_encoder.parameters())
                 + list(self.peak_decoder.parameters()),
-                lr=self.Pretrain_configs.get('learning_rate', 3e-4),
-                weight_decay=self.Pretrain_configs.get('weight_decay', 1e-5)
+                lr=self.pretrain_learning_rate,
+                weight_decay=self.pretrain_weight_decay,
             )
-            self.warmup_iters = self.Pretrain_configs.get('warmup_iters')
-            self.cosine_schedule_period_iters = self.Pretrain_configs.get('cosine_schedule_period_iters')
         else:
             optimizer = torch.optim.Adam(
                 self.parameters(),
-                lr=self.Trainer_configs.get('learning_rate', 5e-4),
-                weight_decay=self.Trainer_configs.get('weight_decay', 1e-5)
+                lr=self.train_learning_rate,
+                weight_decay=self.train_weight_decay
             )
-            self.warmup_iters = self.Trainer_configs.get('warmup_iters')
-            self.cosine_schedule_period_iters = self.Trainer_configs.get('cosine_schedule_period_iters')
 
         # 创建调度器
         lr_scheduler = CosineWarmupScheduler(

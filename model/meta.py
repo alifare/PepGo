@@ -20,17 +20,20 @@ class META:
 
         #configs
         self._configs = configs
-        self._min_mz = self._configs['Model']['Peak']['min_mz']
-        self._max_mz = self._configs['Model']['Peak']['max_mz']
+        self._min_mz = self._configs.Model.Peak.get('min_mz', 0.0)
+        self._max_mz = self._configs.Model.Peak.get('max_mz', 10000.0)
 
-        self._min_peaks = self._configs['Model']['Peak']['min_peak']
-        self._max_peaks = self._configs['Model']['Peak']['max_peak']
+        self._min_peaks = self._configs.Model.Peak.get("min_peak", 0)
+        self._max_peaks = self._configs.Model.Peak.get("max_peak", 10000)
 
-        self._min_intensity = self._configs['Model']['Peak']['min_intensity']
-        self._max_charge = self._configs['Model']['Precursor']['max_charge']
+        self._min_intensity = self._configs.Model.Peak.get('min_intensity', 0.0)
+        self._max_charge = self._configs.Model.Precursor.get('max_charge', 100)
 
-        self._remove_precursor_tol = self._configs['Model']['Precursor']['remove_precursor_tol']
-        self._replace_isoleucine_and_leucine_with_X = self._configs['Model']['Peptide']['replace_isoleucine_and_leucine_with_X']
+        self._remove_precursor_tol = self._configs.Model.Precursor.get('remove_precursor_tol', 2.0)
+        self._replace_isoleucine_and_leucine_with_X = self._configs.Model.Peptide.get('replace_isoleucine_and_leucine_with_X', False)
+
+        self._probe_layers = int(self._configs.MCTTS.Tree.get('probe_layers'))
+        self._ceiling = int(self._configs.MCTTS.Delta.get('ceiling'))
 
         self._sorted_peptides_mass_arr_cache = None
 
@@ -181,23 +184,22 @@ class META:
         residue_mass_values = list(self._tokens.values())
 
         # Probes
-        probe_layers = int(self._configs['MCTTS']['Tree']['probe_layers'])
-        ceiling = int(self._configs['MCTTS']['Delta']['ceiling'])
+
         print(f"生成质量组合池:")
         print(f"  residue数: {len(residue_mass_values)}")
-        print(f"  ceiling: {ceiling}")
-        print(f"  probe层数: {probe_layers}")
+        print(f"  ceiling: {self._ceiling}")
+        print(f"  probe层数: {self._probe_layers}")
 
         peptides_mass_arr = [0.0]
         batch_size = 100000
-        for i in range(1, ceiling + 1):
+        for i in range(1, self._ceiling + 1):
             combi_gen = itertools.combinations_with_replacement(residue_mass_values, i)
             # 分批处理
             batch = []
             for combo in combi_gen:
                 mass = sum(combo)
                 batch.append(mass)
-                if (i <= probe_layers * 1):
+                if (i <= self._probe_layers * 1):
                     batch.append(-mass)
                 if len(batch) >= batch_size:
                     peptides_mass_arr.extend(batch)
@@ -213,7 +215,7 @@ class META:
             peptides_mass_arr.extend(mass_arr)
 
 
-            if(i <= probe_layers*1):
+            if(i <= self._probe_layers*1):
                 mass_arr_negative = [-x for x in mass_arr]
                 peptides_mass_arr.extend(mass_arr_negative)
                 #print(mass_arr_negative)

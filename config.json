@@ -1,59 +1,30 @@
 {
 	"Model":{
-		"Peak": {
-			"min_peak":20,
-			"max_peak":300,
-			"min_mz":50.0,
-			"max_mz":6000.0,
-			"min_intensity":0.01
-		},
 		"Precursor": {
 			"min_charge":1,
 			"max_charge":10,
 			"remove_precursor_tol": 2.0
+		},
+		"Peak": {
+			"min_peak":5,
+			"max_peak":300,
+			"min_mz":50.0,
+			"max_mz":6000.0,
+			"min_intensity":0.01
 		},
 		"Peptide": {
 			"max_peptide_len": 100,
 			"allowed_max_ptm_on_one_residue": 1,
 			"replace_isoleucine_and_leucine_with_X":false
 		},
-		"Probe":{
-			"_ion_type":{
-				"left":"a:-CHO:1,b:-H:1,c:+NHH:1",
-				"right":"x:+CO&-H:1,y:+H:1,z:-NHH:1"
-			},
-			"ion_type":{
-				"left":"a:-CHO:1,b:-H:1",
-				"right":"y:+H:1"
-			},
-			"_ion_type":{
-				"left":"b:-H:1",
-				"right":"y:+H:1"
-			},
-			"neural_loss":"noloss:-*:1",
-			"_neural_loss":"noloss:-*:1,water:-HHO:1,ammonia:-NHHH:1",
-			"charge":"1:+H:1,2:+HH:2,3:+HHH:3",
-			"charge_num": 10
-		},
-		"Transformer":{
+		"Architecture":{
 			"d_model": 512,
 			"dim_feedforward": 1024,
-			"dropout": 0.0,
+			"dropout": 0.1,
 			"n_heads": 8,
-			"n_layers": 9
-		},
-		"my": {
 			"attn_mech": "dot-product",
 			"bias": false,
-			"d_echo_params": 128,
-			"dropout": 0.1,
-			"echo_fourier_num_freqs": 64,
-			"echo_fourier_power": 1.0,
-			"dim_feedforward": 1024,
-			"focal_loss_gamma": 5,
-			"fourier_strategy": "voronov_power",
-			"fourier_trainable": false,
-			"hot_mz_bin_size": 0.5,
+			"ff_bias": true,
 			"n_layers": 7,
 			"_peak_feedforward_hidden_dim": 512,
 			"peak_feedforward_hidden_dim": [2048, 1024, 512],
@@ -71,91 +42,79 @@
 			"precursor_mass_fourier_num_freqs": 128,
 			"precursor_mass_fourier_power": 0.5,
 			"pre_norm": true,
+			"scnorm": false,
 			"use_transformer_bias": false,
-			"train_batch_size": 32,
-			"valid_batch_size": 32,
-			"test_batch_size": 1
-		},
-		"Casanovo": {
-			"train_batch_size": 64,
-			"valid_batch_size": 64,
-			"test_batch_size": 1
-		},
-		"DreaMS": {
-			"d_peak": 44,
-			"d_fourier": 980,
-			"n_layers": 7,
-			"n_heads": 8,
-			"ff_dim": 4096,
-			"ff_peak_depth": 1,
-			"dropout": 0.1,
-			"min_mz": 0.0001,
-			"max_mz": 6000.0,
-			"hot_mz_bin_size": 0.05,
-			"fourier_num_freqs": 36000,
-			"fourier_strategy": "lin_float_int",
+			"fourier_strategy": "voronov_power",
 			"fourier_trainable": false,
-			"ff_fourier_depth": 5,
-			"ff_fourier_d": 512,
-			"ff_out_depth": 1,
-			"graphormer_mz_diffs": true,
-			"use_charge_feature": false,
-			"pre_norm": true,
-			"bias": false,
-			"no_ffs_bias": false,
-			"focal_loss_gamma": 5
+			"funcs": "both",
+			"use_echo": true,
+			"d_echo_params": 128,
+			"echo_fourier_num_freqs": 64,
+			"echo_fourier_power": 1.0,
+			"focal_loss_gamma": 5,
+			"hot_mz_bin_size": 0.5,
+			"mask_ratio": 0.2
 		},
-		"Trainer":{
-			"freeze_encoder": false,
-			"accelerator": "auto",
+		"Basic": {
 			"devices": "auto",
 			"precision": "32-true",
-			"accumulate_grad_batches": 1,
-			"gradient_clip_val": null,
-			"gradient_clip_algorithm": null,
 			"log_metrics": true,
 			"n_log": 1,
 			"tb_summarywriter": true,
-			"allow_overwrite_ckpt_check": true,
-			"save_top_k":1,
-			"every_n_epochs": 1,
-			"learning_rate": 5e-4,
-			"weight_decay": 1e-5,
-			"cosine_schedule_period_iters": null,
-			"train_label_smoothing": 0.01,
+			"accelerator": "auto",
+			"accumulate_grad_batches": 1,
+			"gradient_clip_val": null,
+			"gradient_clip_algorithm": null,
+			"check_val_every_n_epoch": 1,
+			"enable_progress_bar": true,
+			"num_workers":0,
+			"num_sanity_val_steps": 0,
 			"warmup_ratio": 0.05,
 			"warmup_iters": null,
-			"num_sanity_val_steps": 0,
-			"num_workers": 0,
+			"cosine_schedule_period_iters": null,
+			"every_n_epochs": 1
+		},
+		"Train":{
+			"freeze_encoder": false,
+			"save_top_k":1,
+			"learning_rate": 5e-4,
+			"weight_decay": 1e-5,
+			"train_label_smoothing": 0.01,
 			"max_epochs": 3,
 			"log_every_n_steps": 10,
 			"train_batch_size": 12,
 			"valid_batch_size": 12,
-			"test_batch_size": 1,
-			"check_val_every_n_epoch": 1,
-			"enable_progress_bar": true
+			"test_batch_size": 1
 		},
 		"Pretrain": {
-			"mz_max": 6000.0,
-			"temperature": 0.07,
-			"projection_dim": 256,
-			"augmentation_strength": 0.05,
-			"mask_ratio": 0.2,
-			"mz_jitter_ratio": 0.0005,
-			"use_masked_prediction": false,
-			"num_workers":0,
 			"max_epochs":3,
 			"pretrain_batch_size": 32,
 			"prevalid_batch_size": 32,
 			"save_top_k": 1,
-			"every_n_epochs": 1,
 			"learning_rate": 1e-4,
-			"weight_decay": 1e-5,
-			"warmup_ratio": 0.05,
-			"warmup_iters": null,
-			"cosine_schedule_period_iters": null,
-			"check_val_every_n_epoch": 1
+			"weight_decay": 1e-5
+		},
+		"Predict": {
+			"num_workers": 0
 		}
+	},
+	"Probe":{
+			"_ion_type":{
+				"left":"a:-CHO:1,b:-H:1,c:+NHH:1",
+				"right":"x:+CO&-H:1,y:+H:1,z:-NHH:1"
+			},
+			"ion_type":{
+				"left":"a:-CHO:1,b:-H:1",
+				"right":"y:+H:1"
+			},
+			"__ion_type":{
+				"left":"b:-H:1",
+				"right":"y:+H:1"
+			},
+			"neural_loss":"noloss:-*:1",
+			"_neural_loss":"noloss:-*:1,water:-HHO:1,ammonia:-NHHH:1",
+			"charge":"1:+H:1,2:+HH:2,3:+HHH:3",
+			"charge_num": 10
 	},
 	"MCTTS":{
 		"Tree":{

@@ -199,11 +199,38 @@ class MODEL:
         self._proton = self._meta.proton
         self._configs = configs
         self._utils = UTILS()
-        self.Trainer_configs = self._configs.get('Model', {}).get('Trainer', {})
-        self.Pretrain_configs = self._configs.get('Model', {}).get('Pretrain', {})
-        self.Peak_configs = self._configs.get('Model', {}).get('Peak', {})
 
-        self.max_peaks = self.Peak_configs.get('max_peak',300)
+        self.max_peaks = self._configs.Model.Peak.get('max_peak')
+        self.num_workers = self._configs.Model.Basic.get('num_workers')
+        self.predict_num_workers = self._configs.Model.Predict.get('num_workers')
+
+        self.train_every_n_epochs = self._configs.Model.Train.get('every_n_epochs')
+        self.pretrain_every_n_epochs = self._configs.Model.Pretrain.get('every_n_epochs')
+        self.devices = self._configs.Model.Basic.get('devices')
+        self.accelerator = self._configs.Model.Basic.get('accelerator')
+        self.log_metrics = self._configs.Model.Basic.get('log_metrics')
+        self.tb_summarywriter = self._configs.Model.Basic.get('tb_summarywriter')
+        self.precision = self._configs.Model.Basic.get('precision')
+        self.enable_progress_bar = self._configs.Model.Basic.get('enable_progress_bar')
+        self.num_sanity_val_steps = self._configs.Model.Basic.get('num_sanity_val_steps')
+        self.accumulate_grad_batches = self._configs.Model.Basic.get('accumulate_grad_batches')
+        self.gradient_clip_val = self._configs.Model.Basic.get('gradient_clip_val')
+        self.gradient_clip_algorithm = self._configs.Model.Basic.get('gradient_clip_algorithm')
+        self.check_val_every_n_epoch = self._configs.Model.Basic.get('check_val_every_n_epoch')
+        self.warmup_ratio = self._configs.Model.Basic.get('warmup_ratio')
+        self.warmup_iters = self._configs.Model.Basic.get('warmup_iters')
+        self.cosine_schedule_period_iters = self._configs.Model.Basic.get('cosine_schedule_period_iters')
+
+        self.every_n_epochs = self._configs.Model.Basic.get('every_n_epochs')
+
+        self.train_batch_size = self._configs.Model.Train.get('train_batch_size')
+        self.valid_batch_size = self._configs.Model.Train.get('valid_batch_size')
+        self.test_batch_size = self._configs.Model.Train.get('test_batch_size')
+        self.train_max_epochs = self._configs.Model.Train.get('max_epochs')
+
+        self.pretrain_batch_size = self._configs.Model.Pretrain.get('pretrain_batch_size')
+        self.prevalid_batch_size = self._configs.Model.Pretrain.get('prevalid_batch_size')
+        self.pretrain_max_epochs = self._configs.Model.Pretrain.get('max_epochs')
 
         # Initialized later:
         self.tmp_dir = None
@@ -220,7 +247,7 @@ class MODEL:
         self.num_GPUs = torch.cuda.device_count()
         self.num_CPUs = os.cpu_count()
 
-        self.isotope_error_range = self._configs['MCTTS']['Tree']['isotope_error_range']
+        self.isotope_error_range = tuple(self._configs.MCTTS.Tree.get('isotope_error_range', (0, 1)))
 
     def spec_collate(self, item):
         #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' started '+ '+'*100)
@@ -330,8 +357,8 @@ class MODEL:
         pretrain_spec_set = HDF(pretrain_spec)
         train_spec_set_loader = torch.utils.data.DataLoader(
             pretrain_spec_set,
-            batch_size=self.Pretrain_configs.get('pretrain_batch_size'),
-            num_workers=self.Pretrain_configs.get('num_workers'),
+            batch_size=self.pretrain_batch_size,
+            num_workers=self.num_workers,
             collate_fn=self.spec_collate,
             shuffle=True,
         )
@@ -341,8 +368,8 @@ class MODEL:
             prevalid_spec_set = HDF(prevalid_spec)
             valid_spec_set_loader = torch.utils.data.DataLoader(
                 prevalid_spec_set,
-                batch_size=self.Pretrain_configs.get('prevalid_batch_size'),
-                num_workers=self.Pretrain_configs.get('num_workers'),
+                batch_size=self.prevalid_batch_size,
+                num_workers=self.num_workers,
                 collate_fn=self.spec_collate
             )
 
@@ -368,7 +395,7 @@ class MODEL:
         train_spec_set_loader = torch.utils.data.DataLoader(
             train_spec_set,
             batch_size=self.train_batch_size,
-            num_workers=self.Trainer_configs.get('num_workers'),
+            num_workers=self.num_workers,
             collate_fn=self.spec_collate,
             shuffle=True,
         )
@@ -378,7 +405,7 @@ class MODEL:
             valid_spec_set_loader = torch.utils.data.DataLoader(
                 valid_spec_set,
                 batch_size=self.valid_batch_size,
-                num_workers=self.Trainer_configs.get('num_workers'),
+                num_workers=self.num_workers,
                 collate_fn=self.spec_collate
             )
         self.trainer_N.fit(
@@ -399,7 +426,7 @@ class MODEL:
         train_spec_set_loader = torch.utils.data.DataLoader(
             train_spec_set,
             batch_size=self.train_batch_size,
-            num_workers=self.Trainer_configs.get('num_workers'),
+            num_workers=self.num_workers,
             collate_fn=self.spec_collate,
             shuffle=True,
         )
@@ -409,7 +436,7 @@ class MODEL:
             valid_spec_set_loader = torch.utils.data.DataLoader(
                 valid_spec_set,
                 batch_size=self.valid_batch_size,
-                num_workers=self.Trainer_configs.get('num_workers'),
+                num_workers=self.num_workers,
                 collate_fn=self.spec_collate
             )
         self.trainer_C.fit(
@@ -428,14 +455,14 @@ class MODEL:
             output_spec_file = os.path.basename(spec_file)
 
         out_file = output_spec_file \
-                +'.depth'+str(self._configs['MCTTS']['Tree']['depth']) \
-                +'.probe_layers'+str(self._configs['MCTTS']['Tree']['probe_layers']) \
-                +'.depth_Transformer'+str(self._configs['MCTTS']['Tree']['depth_Transformer']) \
-                +'.depth_Transformer_beam'+str(self._configs['MCTTS']['Tree']['depth_Transformer_beam']) \
-                +'.ceiling'+str(self._configs['MCTTS']['Delta']['ceiling']) \
-                +'.budget'+str(self._configs['MCTTS']['Tree']['budget']) \
+                +'.depth'+str(self._configs.MCTTS.Tree.get('depth')) \
+                +'.probe_layers'+str(self._configs.MCTTS.Tree.get('probe_layers')) \
+                +'.depth_Transformer'+str(self._configs.MCTTS.Tree.get('depth_Transformer')) \
+                +'.depth_Transformer_beam'+str(self._configs.MCTTS.Tree.get('depth_Transformer_beam')) \
+                +'.ceiling'+str(self._configs.MCTTS.Delta.get('ceiling')) \
+                +'.budget'+str(self._configs.MCTTS.Tree.get('budget')) \
                 +'.isotope_error_range'+'-'.join([str(i) for i in self.isotope_error_range]) \
-                +'.T_beam_search'+str(int(self._configs['MCTTS']['Delta']['mode']['transformer_beam_search'])) \
+                +'.T_beam_search'+str(int(self._configs.MCTTS.Delta.mode.get('transformer_beam_search'))) \
                 +'.gap_mass.result.txt'
         f_out = open(out_file,'w')
         f_out.write('#true_peptide\tpred_peptide\tmatched\ttrue_mass\tpred_mass\tmass_error\n')
@@ -449,7 +476,7 @@ class MODEL:
         spec_set_loader = torch.utils.data.DataLoader(
             spec_set,
             batch_size=self.test_batch_size,
-            num_workers=self.Trainer_configs.get('num_workers'),
+            num_workers=self.predict_num_workers,
             collate_fn=self.spec_collate,
             shuffle=False,
             persistent_workers=False
@@ -481,13 +508,15 @@ class MODEL:
 
     def configure_callbacks(self, mode:str =None, model_dir:str =None):
         checkpoints_dir = os.path.join(model_dir, 'checkpoints')
+        best_cb = None
+        last_cb = None
 
         if(mode=='pretrain'):
             # 回调1：专职保存“最佳”模型
             best_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
                 filename=self.current_datetime + '-pretrained-encoder-best-{epoch:02d}-{pretrain_val_mz_loss:.4f}',  # 加 'best-' 前缀区分
-                every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
+                every_n_epochs=self.every_n_epochs,
                 monitor="pretrain_val_mz_loss",
                 mode="min",
                 save_top_k=1,
@@ -498,7 +527,7 @@ class MODEL:
             last_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
                 filename=self.current_datetime + '-pretrained-encoder-last-{epoch:02d}-{pretrain_val_mz_loss:.4f}',  # 加 'last-' 前缀区分
-                every_n_epochs=self.Pretrain_configs.get('every_n_epochs', 1),
+                every_n_epochs=self.pretrain_every_n_epochs,
                 save_top_k=1,  # 关键：设为1，保存每个epoch的最新状态
                 monitor=None,  # monitor=None 时，save_top_k=1 的行为是保存最后一个epoch
                 save_last='link',  # 创建 last.ckpt 符号链接指向刚刚保存的动态文件
@@ -509,7 +538,7 @@ class MODEL:
             best_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
                 filename=self.current_datetime + "-best-{epoch:02d}-{step}-{valid_CELoss:.4f}",  # 加 best- 前缀
-                every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
+                every_n_epochs=self.train_every_n_epochs,
                 monitor="valid_CELoss",
                 mode="min",
                 save_top_k=1,
@@ -523,9 +552,11 @@ class MODEL:
                 save_top_k=1,  # 只保留最新的一个动态命名文件
                 monitor=None,  # monitor=None 时，save_top_k=1 保存“最后一个 epoch”的状态
                 save_last='link',  # 关键：创建 last.ckpt 符号链接指向该文件
-                every_n_epochs=self.Trainer_configs.get('every_n_epochs', 1),
+                every_n_epochs=self.train_every_n_epochs,
                 enable_version_counter=False,
             )
+        elif (mode == 'predict'):
+            pass
         else:
             raise ValueError(f"Unknown mode: {mode!r}")
 
@@ -534,12 +565,12 @@ class MODEL:
         return(callbacks)
 
     def initialize_trainer(self, mode: str, model_dir: str):
-        devices = self.Trainer_configs.get('devices', 'auto')
+        devices = self.devices
 
         # ===== 1. 先创建 loggers =====
         loggers = []
 
-        if self.Trainer_configs.get('log_metrics'):
+        if self.log_metrics:
             loggers.append(
                 lightning.pytorch.loggers.CSVLogger(
                     save_dir=model_dir,
@@ -548,7 +579,7 @@ class MODEL:
                 )
             )
 
-        if self.Trainer_configs.get('tb_summarywriter'):
+        if self.tb_summarywriter:
             loggers.append(
                 lightning.pytorch.loggers.TensorBoardLogger(
                     save_dir=model_dir,
@@ -568,47 +599,47 @@ class MODEL:
 
         # ===== 4. 基础配置 =====
         trainer_cfg = dict(
-            accelerator=self.Trainer_configs.get('accelerator'),
+            accelerator=self.accelerator,
             devices=devices,
             enable_checkpointing=False,
-            precision=self.Trainer_configs.get('precision'),
+            precision=self.precision,
             logger=False,  # 临时值，后面会被覆盖
-            enable_progress_bar=self.Trainer_configs.get('enable_progress_bar'),
+            enable_progress_bar=self.enable_progress_bar,
         )
         additional_cfg = dict()
 
         # ===== 5. 模式特定配置 =====
         if mode == 'pretrain':
             additional_cfg = dict(
-                max_epochs=self.Pretrain_configs.get('max_epochs'),
+                max_epochs=self.pretrain_max_epochs,
                 callbacks=callbacks,
-                check_val_every_n_epoch=self.Pretrain_configs.get('check_val_every_n_epoch', 1),
+                check_val_every_n_epoch=self.check_val_every_n_epoch,
                 enable_checkpointing=True,
                 strategy=self._get_strategy(),
                 logger=loggers if loggers else False,
             )
         elif mode == 'finetune':
             additional_cfg = dict(
-                max_epochs=self.Trainer_configs.get('max_epochs'),
-                num_sanity_val_steps=self.Trainer_configs.get('num_sanity_val_steps'),
-                accumulate_grad_batches=self.Trainer_configs.get('accumulate_grad_batches'),
-                gradient_clip_val=self.Trainer_configs.get('gradient_clip_val'),
-                gradient_clip_algorithm=self.Trainer_configs.get('gradient_clip_algorithm'),
+                max_epochs=self.train_max_epochs,
+                num_sanity_val_steps=self.num_sanity_val_steps,
+                accumulate_grad_batches=self.accumulate_grad_batches,
+                gradient_clip_val=self.gradient_clip_val,
+                gradient_clip_algorithm=self.gradient_clip_algorithm,
                 callbacks=callbacks,
-                check_val_every_n_epoch=self.Trainer_configs.get('check_val_every_n_epoch', 1),
+                check_val_every_n_epoch=self.check_val_every_n_epoch,
                 enable_checkpointing=True,
                 logger=loggers if loggers else False,  # 使用创建好的 loggers
                 strategy=self._get_strategy(),
             )
         elif mode == 'train':
             additional_cfg = dict(
-                max_epochs=self.Trainer_configs.get('max_epochs'),
-                num_sanity_val_steps=self.Trainer_configs.get('num_sanity_val_steps'),
-                accumulate_grad_batches=self.Trainer_configs.get('accumulate_grad_batches'),
-                gradient_clip_val=self.Trainer_configs.get('gradient_clip_val'),
-                gradient_clip_algorithm=self.Trainer_configs.get('gradient_clip_algorithm'),
+                max_epochs=self.train_max_epochs,
+                num_sanity_val_steps=self.num_sanity_val_steps,
+                accumulate_grad_batches=self.accumulate_grad_batches,
+                gradient_clip_val=self.gradient_clip_val,
+                gradient_clip_algorithm=self.gradient_clip_algorithm,
                 callbacks=callbacks,
-                check_val_every_n_epoch=self.Trainer_configs.get('check_val_every_n_epoch', 1),
+                check_val_every_n_epoch=self.check_val_every_n_epoch,
                 enable_checkpointing=True,
                 logger=loggers if loggers else False,  # 使用创建好的 loggers
                 strategy=self._get_strategy(),
@@ -617,7 +648,7 @@ class MODEL:
             additional_cfg = dict(
                 devices=devices,
                 accelerator="auto",
-                enable_progress_bar=True,
+                enable_progress_bar=self.enable_progress_bar,
                 strategy="auto"
             )
         else:
@@ -630,7 +661,7 @@ class MODEL:
         trainer = pl.Trainer(**trainer_cfg)
         return trainer
 
-    def initialize_models(self, mode=None, encoder=None, models_dir=None, prescan_spec=None, pretrained_ckpt=None) -> None:
+    def initialize_models(self, mode=None, models_dir=None, prescan_spec=None, pretrained_ckpt=None) -> None:
 
         def prescan(data_loader):
             if data_loader is None:
@@ -639,52 +670,35 @@ class MODEL:
 
             # 计算真实的总步数
             steps_per_epoch = len(data_loader)
-            max_epochs = self.Pretrain_configs.get('max_epochs') if(mode=='pretrain') else self.Trainer_configs.get('max_epochs')
+            max_epochs = self.pretrain_max_epochs if(mode=='pretrain') else self.train_max_epochs
             total_steps = steps_per_epoch * max_epochs
 
-            # 根据模式选择预热比例
-            if(mode=='pretrain'):
-                warmup_ratio = self.Pretrain_configs.get('warmup_ratio', 0.12)
-            else:
-                warmup_ratio = self.Trainer_configs.get('warmup_ratio', 0.06)
-
             # 自动计算正确的参数
-            correct_warmup_iters = int(total_steps * warmup_ratio)
+            correct_warmup_iters = int(total_steps * self.warmup_ratio)
             correct_cosine_period = total_steps
 
-            if(mode=='pretrain'):
-                user_warmup = self.Pretrain_configs.get('warmup_iters')
-                if(user_warmup is None):
-                    self.Pretrain_configs['warmup_iters'] = correct_warmup_iters
+            if(self.warmup_iters is None):
+                self._configs.Model.Basic.warmup_iters = correct_warmup_iters
 
-                user_cosine = self.Pretrain_configs.get('cosine_schedule_period_iters')
-                if(user_cosine is None):
-                    self.Pretrain_configs['cosine_schedule_period_iters'] = correct_cosine_period
-            else:
-                user_warmup = self.Trainer_configs.get('warmup_iters')
-                if(user_warmup is None):
-                    self.Trainer_configs['warmup_iters'] = correct_warmup_iters
-
-                user_cosine = self.Trainer_configs.get('cosine_schedule_period_iters')
-                if(user_cosine is None):
-                    self.Trainer_configs['cosine_schedule_period_iters'] = correct_cosine_period
+            if(self.cosine_schedule_period_iters is None):
+                self._configs.Model.Basic.cosine_schedule_period_iters = correct_cosine_period
 
         if(mode=='pretrain'):
             model_dir_encoder = os.path.join(models_dir, 'ckpt_pretrain')
             self._utils.make_dir(model_dir_encoder)
             self.pretrainer = self.initialize_trainer(mode=mode, model_dir=model_dir_encoder)
-            self.Transformer_encoder = self.initialize_one_model(mode=mode, encoder=encoder, model_dir=model_dir_encoder)
-            self.train_batch_size, self.valid_batch_size, self.test_batch_size =self.Transformer_encoder.train_sizes
+            self.Transformer_encoder = self.initialize_one_model(mode=mode, model_dir=model_dir_encoder)
+            #self.train_batch_size, self.valid_batch_size, self.test_batch_size =self.Transformer_encoder.train_sizes
         elif(mode=='finetune'):
             model_dir_N = os.path.join(models_dir, 'ckpt_N')
             model_dir_C = os.path.join(models_dir, 'ckpt_C')
             self.trainer_N = self.initialize_trainer(mode=mode, model_dir=model_dir_N)
             self.trainer_C = self.initialize_trainer(mode=mode, model_dir=model_dir_C)
 
-            self.Transformer_N = self.initialize_one_model(mode=mode, encoder=encoder, ckpt_path=pretrained_ckpt)
-            self.Transformer_C = self.initialize_one_model(mode=mode, encoder=encoder, ckpt_path=pretrained_ckpt)
+            self.Transformer_N = self.initialize_one_model(mode=mode, ckpt_path=pretrained_ckpt)
+            self.Transformer_C = self.initialize_one_model(mode=mode, ckpt_path=pretrained_ckpt)
 
-            self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
+            #self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
 
         elif(mode=='train' or mode=='predict'):
             model_dir_N = os.path.join(models_dir, 'ckpt_N')
@@ -695,18 +709,19 @@ class MODEL:
             self.trainer_N = self.initialize_trainer(mode=mode, model_dir=model_dir_N)
             self.trainer_C = self.initialize_trainer(mode=mode, model_dir=model_dir_C)
 
-            self.Transformer_N = self.initialize_one_model(mode=mode, encoder=encoder, model_dir=model_dir_N)
-            self.Transformer_C = self.initialize_one_model(mode=mode, encoder=encoder, model_dir=model_dir_C)
+            self.Transformer_N = self.initialize_one_model(mode=mode, model_dir=model_dir_N)
+            self.Transformer_C = self.initialize_one_model(mode=mode, model_dir=model_dir_C)
 
-            self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
+            #self.train_batch_size, self.valid_batch_size, self.test_batch_size = self.Transformer_N.train_sizes
             #print(self.train_batch_size, self.valid_batch_size, self.test_batch_size)
 
         if prescan_spec is not None:
-            prescan_batch_size=self.train_batch_size
-            prescan_num_workers=self.Trainer_configs.get('num_workers')
+            prescan_batch_size=None
+            prescan_num_workers=self.num_workers
             if mode=='pretrain':
-                prescan_batch_size=self.Pretrain_configs.get('pretrain_batch_size')
-                prescan_num_workers=self.Pretrain_configs.get('num_workers')
+                prescan_batch_size=self.pretrain_batch_size
+            elif mode=='train' or mode=='finetune':
+                prescan_batch_size=self.train_batch_size
 
             prescan_spec_set = HDF(prescan_spec)
             prescan_spec_set_loader = torch.utils.data.DataLoader(
@@ -749,15 +764,15 @@ class MODEL:
             )
         return ckpt_hparams, state_dict
 
-    def initialize_one_model(self, mode=None, encoder=None, model_dir=None, ckpt_path=None) -> None:
+    def initialize_one_model(self, mode=None, model_dir=None, ckpt_path=None) -> None:
         hparams = dict(configs=self._configs, meta=self._meta)
 
         init_model = None
         if mode == 'pretrain':
-            init_model = Transformer(mode=mode, encoder=encoder, **hparams)
+            init_model = Transformer(mode=mode, **hparams)
 
         elif mode == 'train':
-            init_model = Transformer(mode=mode, encoder=encoder, **hparams)
+            init_model = Transformer(mode=mode, **hparams)
 
         elif mode == 'finetune':
             ckpt_path = self._resolve_ckpt_path(mode, model_dir, ckpt_path, 'last.ckpt')
@@ -773,7 +788,6 @@ class MODEL:
                 mode=mode,
                 configs=self._configs,
                 meta=self._meta,
-                encoder=encoder,
             )
             missing, unexpected = init_model.load_state_dict(filtered, strict=False)
             logger.info(
@@ -800,7 +814,6 @@ class MODEL:
                 mode=ckpt_mode,
                 configs=self._configs,
                 meta=self._meta,
-                encoder=encoder,
             )
             try:
                 init_model.load_state_dict(state_dict, strict=True)
@@ -827,9 +840,9 @@ class MODEL:
             The strategy parameter for the Trainer.
 
         """
-        if self.Trainer_configs.get('accelerator') in ("cpu", "mps"):
+        if self.accelerator in ("cpu", "mps"):
             return "auto"
-        elif self.Trainer_configs.get('devices') == 1:
+        elif self.devices == 1:
             return "auto"
         elif torch.cuda.device_count() > 1:
             return DDPStrategy(find_unused_parameters=False, static_graph=True)

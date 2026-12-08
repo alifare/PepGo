@@ -6,7 +6,7 @@ import einops
 import torch
 from torch import nn
 from typing import Sequence, List, Union, Iterable
-
+import pprint as pprint
 from deepdiff import DeepDiff
 
 from sortedcontainers import SortedDict, SortedSet
@@ -241,21 +241,20 @@ class PrecursorEncoder(nn.Module):
     def __init__(self, configs=None):
         super().__init__()
         self._utils = UTILS()
+        self._configs = configs
 
-        self.d_model = configs.get('d_model', 512)
-        self.max_charge = configs.get('max_charge', 10)
-
-        self.strategy = configs.get('fourier_strategy', 'voronov_power')
-        self.precursor_mass_fourier_num_freqs = configs.get('precursor_mass_fourier_num_freqs', 128)
-        self.precursor_mass_fourier_power = configs.get('precursor_mass_fourier_power', 0.5)
-        self.fourier_trainable = configs.get('fourier_trainable', False)
-        self.funcs = 'both'
-
-        self.precursor_min_mass = configs.get('precursor_min_mass', 0.1)
-        self.precursor_max_mass = configs.get('precursor_max_mass', 6000.0)
+        self.max_charge = self._configs.Model.Precursor.get('max_charge')
+        self.d_model = self._configs.Model.Architecture.get('d_model')
+        self.fourier_strategy = self._configs.Model.Architecture.get('fourier_strategy')
+        self.precursor_mass_fourier_num_freqs = self._configs.Model.Architecture.get('precursor_mass_fourier_num_freqs')
+        self.precursor_mass_fourier_power = self._configs.Model.Architecture.get('precursor_mass_fourier_power')
+        self.fourier_trainable = self._configs.Model.Architecture.get('fourier_trainable')
+        self.funcs = self._configs.Model.Architecture.get('funcs')
+        self.precursor_min_mass = self._configs.Model.Architecture.get('precursor_min_mass')
+        self.precursor_max_mass = self._configs.Model.Architecture.get('precursor_max_mass')
 
         self.precursor_mass_fourier = FourierFeatures(
-            strategy=self.strategy,
+            strategy=self.fourier_strategy,
             x_min=self.precursor_min_mass,
             x_max=self.precursor_max_mass,
             num_freqs=self.precursor_mass_fourier_num_freqs,
@@ -378,19 +377,6 @@ class PrecursorEncoder(nn.Module):
         h_base = self.encode_base(precursors_mass, precursors_charge)
         return self.peptide_head(h_base).unsqueeze(1)   # (b, 1, d)
 
-    #Debugging===========================================================================
-    def forward_peptide_casanovo(self, precursors_mass, precursors_charge):
-        """
-        peptide 分支：恢复旧版 PeptideDecoder 内部的 global token 生成。
-        不走 peptide_head。
-        """
-        masses = self.mass_encoder_casanovo(precursors_mass[:, None]).squeeze(1)
-        charges = self.charge_encoder_casanovo(precursors_charge.int() - 1)
-        global_token = masses + charges
-
-        return global_token  # (b, 1, d)，norm ~ 600
-    #Debugging===========================================================================
-
     def forward(self, precursors_mass, precursors_charge):
         raise NotImplementedError(
             "Use forward_spectrum() or forward_peptide() explicitly."
@@ -400,28 +386,33 @@ class PeakEncoder(nn.Module):
     def __init__(self, configs):
         super().__init__()
         self._utils = UTILS()
+        self._configs = configs
 
-        self.fourier_strategy = configs.get('fourier_strategy', 'voronov_power')
+        self.d_model = self._configs.Model.Architecture.get('d_model')
 
-        self.peak_min_mz = configs.get('peak_min_mz', 0.001)
-        self.peak_max_mz = configs.get('peak_max_mz', 6000.0)
-        self.peak_mz_fourier_num_freqs = configs.get('peak_mz_fourier_num_freqs', 256)
-        self.peak_mz_fourier_power = configs.get('peak_mz_fourier_power', 2.0)
+        self.fourier_strategy = self._configs.Model.Architecture.get('fourier_strategy')
+        self.peak_min_mz = self._configs.Model.Architecture.get('peak_min_mz')
+        self.peak_max_mz = self._configs.Model.Architecture.get('peak_max_mz')
+        self.peak_mz_fourier_num_freqs = self._configs.Model.Architecture.get('peak_mz_fourier_num_freqs')
+        self.peak_mz_fourier_power = self._configs.Model.Architecture.get('peak_mz_fourier_power')
 
-        self.echo_min_mz = configs.get('echo_min_mz', self.peak_min_mz)
-        self.echo_max_mz = configs.get('echo_max_mz', self.peak_max_mz)
-        self.echo_fourier_num_freqs = configs.get('echo_fourier_num_freqs', 64)
-        self.echo_fourier_power = configs.get('echo_fourier_power', 1.0)
+        self.peak_min_intensity = self._configs.Model.Architecture.get('peak_min_intensity')
+        self.peak_max_intensity = self._configs.Model.Architecture.get('peak_max_intensity')
+        self.peak_intensity_fourier_num_freqs = self._configs.Model.Architecture.get('peak_intensity_fourier_num_freqs')
+        self.peak_intensity_fourier_power = self._configs.Model.Architecture.get('peak_intensity_fourier_power')
 
-        self.peak_min_intensity = configs.get('peak_min_intensity', 1e-6)
-        self.peak_max_intensity = configs.get('peak_max_intensity', 1.0)
-        self.peak_intensity_fourier_num_freqs = configs.get('peak_intensity_fourier_num_freqs', 256)
-        self.peak_intensity_fourier_power = configs.get('peak_intensity_fourier_power', 1.0)
+        self.peak_feedforward_hidden_dim = self._configs.Model.Architecture.get('peak_feedforward_hidden_dim')
+        self.peak_feedforward_depth = self._configs.Model.Architecture.get('peak_feedforward_depth')
+        self.ff_bias = self._configs.Model.Architecture.get('ff_bias')
 
-        self.fourier_trainable = configs.get('fourier_trainable', False)
-        self.use_echo = configs.get('use_echo', True)
-        self.dropout = configs.get('dropout', 0.1)
+        self.echo_min_mz = self._configs.Model.Architecture.get('echo_min_mz', self.peak_min_mz)
+        self.echo_max_mz = self._configs.Model.Architecture.get('echo_max_mz', self.peak_max_mz)
+        self.echo_fourier_num_freqs = self._configs.Model.Architecture.get('echo_fourier_num_freqs')
+        self.echo_fourier_power = self._configs.Model.Architecture.get('echo_fourier_power')
 
+        self.fourier_trainable = self._configs.Model.Architecture.get('fourier_trainable')
+        self.use_echo = self._configs.Model.Architecture.get('use_echo')
+        self.dropout = self._configs.Model.Architecture.get('dropout')
 
         # ========== 傅里叶特征编码器 for mz ==========
         self.fourier_mz = FourierFeatures(
@@ -452,11 +443,6 @@ class PeakEncoder(nn.Module):
             x_max = self.peak_max_intensity,
             trainable = self.fourier_trainable
         )
-
-        self.d_model = configs.get('d_model', 512)
-        self.peak_feedforward_hidden_dim = configs.get('peak_feedforward_hidden_dim', 2 * self.fourier_mz.num_features())
-        self.peak_feedforward_depth = configs.get('peak_feedforward_depth', 5)
-        self.ff_bias = configs.get('ff_bias', True)
 
         # FFN 将傅里叶特征映射到 self.d_model
         self.ff_fourier_mz = FeedForward(
@@ -498,13 +484,17 @@ class PeakEncoder(nn.Module):
 class PeakDecoder(torch.nn.Module):
     def __init__(self, configs=None):
         super().__init__()
-        self.peak_max_mz = configs.get('peak_max_mz', 6000.0)
-        self.bin_size = configs.get('hot_mz_bin_size', 0.05)
-        self.num_classes = self.num_hot_classes(max_val=self.peak_max_mz, bin_size=self.bin_size)
+        self._configs = configs
 
-        self.d_model = configs.get('d_model', 512)
-        self.dropout = configs.get('dropout', 0.1)
+        self.peak_max_mz = self._configs.Model.Architecture.get('peak_max_mz')
+        self.hot_mz_bin_size = self._configs.Model.Architecture.get('hot_mz_bin_size')
+        self.num_classes = self.num_hot_classes(
+            max_val=self.peak_max_mz,
+            bin_size=self.hot_mz_bin_size
+        )
 
+        self.d_model = self._configs.Model.Architecture.get('d_model')
+        self.dropout = self._configs.Model.Architecture.get('dropout')
 
         # ========== 预训练输出头 ==========
         # m/z 预测头（分类）
@@ -540,7 +530,7 @@ class PeakDecoder(torch.nn.Module):
     ) -> torch.Tensor:
         """ Assumes that last dimension of mzs is singleton. """
         special_masks = [vals == v for v in special_vals]
-        classes = torch.round(vals / self.bin_size).long()
+        classes = torch.round(vals / self.hot_mz_bin_size).long()
         classes = classes.clamp(max=self.num_classes - 1)  # clamp not to have a separate class for max_mz
         for i, m in enumerate(special_masks):
             classes[m] = self.num_classes + i
@@ -560,12 +550,11 @@ class SpectrumEncoder(nn.Module):
         super().__init__()
         if configs is None:
             raise ValueError("configs must be provided")
-        if not isinstance(configs, dict):
-            raise ValueError("configs must be a dict")
 
+        self._configs = configs
         self._utils = UTILS()
 
-        self.dim_feedforward = configs.get('dim_feedforward')
+        self.dim_feedforward = self._configs.Model.Architecture.get('dim_feedforward')
         self.peak_encoder = PeakEncoder(configs)
         self.transformer_encoder = TransformerEncoder(configs)
 
@@ -595,14 +584,17 @@ class TransformerEncoder(nn.Module):
     def __init__(self, configs):
         super().__init__()
         self._utils = UTILS()
-        self.d_model = configs.get('d_model', 512)
-        self.n_heads = configs.get('n_heads', 8)
-        self.dim_feedforward = configs.get('dim_feedforward', 1024)
-        self.n_layers = configs.get('n_layers', 7)
-        self.dropout = configs.get('dropout', 0.1)
+        self._configs = configs
 
-        self.pre_norm = configs.get('pre_norm', True)
-        self.scnorm = configs.get('scnorm', False)
+        self.d_model = self._configs.Model.Architecture.get('d_model')
+        self.n_heads = self._configs.Model.Architecture.get('n_heads')
+
+        self.dim_feedforward = self._configs.Model.Architecture.get('dim_feedforward')
+        self.n_layers = self._configs.Model.Architecture.get('n_layers')
+        self.dropout = self._configs.Model.Architecture.get('dropout')
+
+        self.pre_norm = self._configs.Model.Architecture.get('pre_norm')
+        self.scnorm = self._configs.Model.Architecture.get('scnorm')
         self._gradient_checkpointing = False
 
         self.atts = torch.nn.ModuleList([MultiheadAttention(configs) for _ in range(self.n_layers)])
@@ -831,17 +823,20 @@ class FocalLoss(nn.Module):
 class MultiheadAttention(nn.Module):
     """
     MultiheadAttention module
-    I learned a lot from https://github.com/pytorch/fairseq/blob/master/fairseq/modules/multihead_attention.py
+    Learned a lot from https://github.com/pytorch/fairseq/blob/master/fairseq/modules/multihead_attention.py
     """
     def __init__(self, configs, mhatype='regular'):
         super().__init__()
         self._utils = UTILS()
-        self.d_model = configs.get('d_model', 512)
-        self.n_heads = configs.get('n_heads', 8)
-        self.dropout = configs.get('dropout', 0.1)
-        self.use_transformer_bias = configs.get('use_transformer_bias', False)
-        self.attn_mech = configs.get('attn_mech', 'dot-product')
-        self.d_echo_params = configs.get('d_echo_params', 0)
+        self._configs = configs
+        self.d_model = self._configs.Model.Architecture.get('d_model')
+        self.n_heads = self._configs.Model.Architecture.get('n_heads')
+        self.dropout = self._configs.Model.Architecture.get('dropout')
+
+        self.use_transformer_bias = self._configs.Model.Architecture.get('use_transformer_bias')
+        self.attn_mech = self._configs.Model.Architecture.get('attn_mech')
+        self.d_echo_params = self._configs.Model.Architecture.get('d_echo_params')
+        self.echo_fourier_num_freqs = self._configs.Model.Architecture.get('echo_fourier_num_freqs')
 
         self.mhatype = mhatype
         assert self.mhatype in {'regular', 'ref'}, \
@@ -859,7 +854,7 @@ class MultiheadAttention(nn.Module):
             self.biases = torch.nn.Parameter(torch.Tensor(4 * self.d_model))
 
         if(self.d_echo_params and self.mhatype=='regular'):
-            expected = 2 * configs.get('echo_fourier_num_freqs', 64)  # funcs='both' 时为 2×
+            expected = 2 * self.echo_fourier_num_freqs  # funcs='both' 时为 2×
             assert self.d_echo_params == expected, f"d_echo_params ({self.d_echo_params}) must equal echo_fourier feature dim ({expected})"
             self.lin_echo = nn.Linear(self.d_echo_params, self.n_heads, bias=False)
 
@@ -976,11 +971,12 @@ class tFeedForward(nn.Module):
     def __init__(self, configs):
         super().__init__()
         self._utils = UTILS()
-        self.dropout = configs.get('dropout', 0.1)
-        self.d_model = configs.get('d_model')
-        self.dim_feedforward = configs.get('dim_feedforward')
+        self._configs = configs
 
-        self.use_transformer_bias = configs.get('use_transformer_bias', False)
+        self.dropout = self._configs.Model.Architecture.get('dropout')
+        self.d_model = self._configs.Model.Architecture.get('d_model')
+        self.dim_feedforward = self._configs.Model.Architecture.get('dim_feedforward')
+        self.use_transformer_bias = self._configs.Model.Architecture.get('use_transformer_bias')
         self.in_proj = nn.Linear(self.d_model, self.dim_feedforward, bias=self.use_transformer_bias)
         self.out_proj = nn.Linear(self.dim_feedforward, self.d_model, bias=self.use_transformer_bias)
 
@@ -1091,11 +1087,12 @@ class PeptideDecoder(ModelMixin):
         """Initialize a PeptideDecoder."""
         super().__init__()
         self._utils = UTILS()
-        self.d_model = configs.get('d_model', 512)
-        self.n_heads = configs.get('n_heads', 8)
-        self.dim_feedforward = configs.get('dim_feedforward', 1024)
-        self.n_layers = configs.get('n_layers', 9)
-        self.dropout = configs.get('dropout', 0.0)
+        self._configs = configs
+        self.d_model = self._configs.Model.Architecture.get('d_model')
+        self.n_heads = self._configs.Model.Architecture.get('n_heads')
+        self.dim_feedforward = self._configs.Model.Architecture.get('dim_feedforward')
+        self.n_layers = self._configs.Model.Architecture.get('n_layers')
+        self.dropout = self._configs.Model.Architecture.get('dropout')
 
         if (isinstance(n_tokens, int) and isinstance(padding_int, int)):
             self.n_tokens = n_tokens
@@ -1136,14 +1133,12 @@ class PeptideDecoder(ModelMixin):
 
     def embed(
             self,
-            tokens: torch.Tensor | None,
-            *args: torch.Tensor,
-            memory: torch.Tensor | None,
+            tokens: torch.Tensor | None = None,
+            memory: torch.Tensor | None = None,
             memory_key_padding_mask: torch.Tensor | None = None,
             memory_mask: torch.Tensor | None = None,
             tgt_mask: torch.Tensor | None = None,
             global_token: torch.Tensor | None = None,
-            **kwargs,
     ) -> torch.Tensor:
         """Embed a collection of sequences.
 
@@ -1187,20 +1182,16 @@ class PeptideDecoder(ModelMixin):
         if tokens is None:
             tokens = torch.tensor([[]]).to(self.device)
 
-        '''
-        assert global_token is not None, "PeptideDecoder.embed: global_token must be provided"
-
-        if tokens is None:
-            tokens = torch.empty(
-                global_token.shape[0], 0,  # ← 从 global_token 推断 batch
-                dtype=torch.long,
-                device=self.device,
-            )
-        '''
+        #self._utils.parse_var(tokens)
 
         # Encode everything:
         encoded = self.token_encoder(tokens)
+
+        #self._utils.parse_var(encoded)
+        #self._utils.parse_var(global_token)
         encoded = torch.cat([global_token, encoded], dim=1)
+        #self._utils.parse_var(encoded)
+        #sys.exit()
 
         # Create the padding mask:
         tgt_key_padding_mask = encoded.sum(axis=2) == 0
@@ -1225,14 +1216,12 @@ class PeptideDecoder(ModelMixin):
 
     def forward(
             self,
-            tokens: torch.Tensor | None,
-            *args: torch.Tensor,
-            memory: torch.Tensor | None,
+            tokens: torch.Tensor | None = None,
+            memory: torch.Tensor | None = None,
             memory_key_padding_mask: torch.Tensor | None = None,
             memory_mask: torch.Tensor | None = None,
             tgt_mask: torch.Tensor | None = None,
             global_token: torch.Tensor | None = None,
-            **kwargs,
     ) -> torch.Tensor:
         """Decode a collection of sequences.
 
@@ -1270,15 +1259,14 @@ class PeptideDecoder(ModelMixin):
             prediction.
 
         """
+
         emb = self.embed(
-            tokens,
-            *args,
+            tokens=tokens,
             memory=memory,
             memory_key_padding_mask=memory_key_padding_mask,
             memory_mask=memory_mask,
             tgt_mask=tgt_mask,
             global_token=global_token,
-            **kwargs,
         )
         return self.final(emb)
 

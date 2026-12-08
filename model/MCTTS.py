@@ -108,7 +108,6 @@ class Monte_Carlo_Double_Root_Tree:
         self._utils = UTILS()
         self._meta = meta
         self._configs = configs
-        self.Peptide_configs = self._configs.get('Model', {}).get('Peptide', {})
 
         #Meta infomation
         self._proton = self._meta.proton
@@ -128,32 +127,34 @@ class Monte_Carlo_Double_Root_Tree:
         self._sorted_peptides_mass_arr_len = len(self._sorted_peptides_mass_arr)
 
         #Configs
-        self._budget = int(self._configs['MCTTS']['Tree']['budget'])
+        self._budget = int(self._configs.MCTTS.Tree.get('budget'))
+        self._depth = int(self._configs.MCTTS.Tree.get('depth'))
+        self._depth_Transformer = int(self._configs.MCTTS.Tree.get('depth_Transformer'))
+        self._depth_Transformer_beam = int(self._configs.MCTTS.Tree.get('depth_Transformer_beam'))
 
-        self._depth = int(self._configs['MCTTS']['Tree']['depth'])
-        self._depth_Transformer = int(self._configs['MCTTS']['Tree']['depth_Transformer'])
-        self._depth_Transformer_beam = int(self._configs['MCTTS']['Tree']['depth_Transformer_beam'])
-        self._probe_layers = int(self._configs['MCTTS']['Tree']['probe_layers'])
+        self._probe_layers = int(self._configs.MCTTS.Tree.get('probe_layers'))
+        self._ion_type_left = self.make_eval_dict(self._configs.Probe.ion_type.get('left'))
+        self._ion_type_right = self.make_eval_dict(self._configs.Probe.ion_type.get('right'))
+        self._neural_loss = self.make_eval_dict(self._configs.Probe.get('neural_loss'))
 
-        self._ion_type_left = self.make_eval_dict(self._configs['Model']['Probe']['ion_type']['left'])
-        self._ion_type_right = self.make_eval_dict(self._configs['Model']['Probe']['ion_type']['right'])
-        self._neural_loss = self.make_eval_dict(self._configs['Model']['Probe']['neural_loss'])
+        self._charge_num = self._configs.Probe.get('charge_num')
 
-        self._ceiling = int(self._configs['MCTTS']['Delta']['ceiling'])
-        self._standard_deviation = float(self._configs['MCTTS']['Delta']['standard_deviation'])
+        self._ceiling = int(self._configs.MCTTS.Delta.get('ceiling'))
+
+        self._standard_deviation = float(self._configs.MCTTS.Delta.get('standard_deviation'))
 
         #self._SCALAR = math.sqrt(2.0)
         #self._SCALAR = 0.001 * math.sqrt(2.0)
         self._SCALAR = 0.001
         #self._SCALAR_Transformer = math.sqrt(2.0)
         self._SCALAR_Transformer = 0.001
-        self._pep_len = self.Peptide_configs.get('max_peptide_len', 100)
+        self.max_peptide_len = self._configs.Model.Peptide.get('max_peptide_len')
 
         #Delta reward generated in simulation step
-        self.probe_bisect_search_delta = self._configs['MCTTS']['Delta']['mode']['probe_bisect_search']
-        self.transformer_bisect_search_delta = self._configs['MCTTS']['Delta']['mode']['transformer_bisect_search']
-        self.transformer_beam_search_delta = self._configs['MCTTS']['Delta']['mode']['transformer_beam_search']
-        self.isotope_error_range = self._configs['MCTTS']['Tree']['isotope_error_range']
+        self.probe_bisect_search_delta = self._configs.MCTTS.Delta.mode.get('probe_bisect_search')
+        self.transformer_bisect_search_delta = self._configs.MCTTS.Delta.mode.get('transformer_bisect_search')
+        self.transformer_beam_search_delta = self._configs.MCTTS.Delta.mode.get('transformer_beam_search')
+        self.isotope_error_range = self._configs.MCTTS.Tree.get('isotope_error_range')
 
         #Transformer models
         #self.Transformer_N = Transformer_N
@@ -163,7 +164,8 @@ class Monte_Carlo_Double_Root_Tree:
         #Others
         self._size_upper_limit = pow(len(self._tokens_values), self._ceiling)
 
-        self.test_batch_size = self._configs['Model']['Trainer']['test_batch_size']
+        self.test_batch_size = self._configs.Model.Train.get('test_batch_size')
+
         self.num_GPUs = torch.cuda.device_count()
         self.num_CPUs = os.cpu_count()
         self.max_workers_per_GPU = max(self.test_batch_size, self.num_CPUs // self.num_GPUs)
@@ -183,13 +185,12 @@ class Monte_Carlo_Double_Root_Tree:
 
     def readin_charge(self, charge_num=None):
         if(charge_num==None):
-            charge_num = self._configs['Model']['Probe']['charge_num']
+            charge_num = self._charge_num
         elif(not isinstance(charge_num, int)):
             sys.exit('charge_num must be an integer!')
 
         charge_str = ','.join([str(i)+':+'+'H'*i+':'+str(i) for i in range(1, charge_num+1)])
         charge = self.make_eval_dict(charge_str)
-        #self._charge = self.make_eval_dict(self._configs['Model']['Probe']['charge'])
         return(charge)
 
     def make_eval_dict(self, string):
@@ -393,8 +394,8 @@ class Monte_Carlo_Double_Root_Tree:
 
                 for e in branches_values:
                     e= root_residue_list_nohead + e
-                    if(len(e)>=self._pep_len):
-                        sys.exit('len(e)>=self._pep_len:'+len(e))
+                    if(len(e)>=self.max_peptide_len):
+                        sys.exit('len(e)>=self.max_peptide_len:'+len(e))
                     branches.append(e)
                     last_logits_indices.append(i - branches_arr_len)
 
@@ -407,17 +408,17 @@ class Monte_Carlo_Double_Root_Tree:
 
             repeat_n = len(branches)
             branches = model.tokenizer.tokenize(branches)
-            branches = branches.to(model.decoder.device)
+            branches = branches.to(model.peptide_decoder.device)
 
             precursors_n = einops.repeat(precursor, "B L -> (B S) L", S=repeat_n)
             memories_n = einops.repeat(memories, "B L V -> (S B) L V", S=repeat_n)
             mem_masks_n = einops.repeat(mem_masks, "B L -> (S B) L", S=repeat_n)
 
-            precursors_n = precursors_n.to(model.decoder.device)
-            memories_n = memories_n.to(model.decoder.device)
-            mem_masks_n = mem_masks_n.to(model.decoder.device)
+            precursors_n = precursors_n.to(model.peptide_decoder.device)
+            memories_n = memories_n.to(model.peptide_decoder.device)
+            mem_masks_n = mem_masks_n.to(model.peptide_decoder.device)
 
-            logits = model.decoder(
+            logits = model.peptide_decoder(
                 tokens=branches,
                 memory=memories_n,
                 memory_key_padding_mask=mem_masks_n,
@@ -430,7 +431,7 @@ class Monte_Carlo_Double_Root_Tree:
             indices += logits.shape[1]
             indices = indices.unsqueeze(1).unsqueeze(2)  # [4, 1, 1]
             indices = indices.expand(-1, -1, logits_last_dim)  # [4, 1, 39]
-            indices = indices.to(model.decoder.device)
+            indices = indices.to(model.peptide_decoder.device)
 
             last_logits = torch.gather(logits, dim=1, index=indices)  # [4, 1, 39]
             last_logits = last_logits.squeeze(1)  # [4, 39]
@@ -470,8 +471,8 @@ class Monte_Carlo_Double_Root_Tree:
                 branches = []
                 for e in branches_values:
                     e= root_residue_list_nohead + e
-                    if(len(e)>=self._pep_len):
-                        sys.exit('len(e)>=self._pep_len:'+len(e))
+                    if(len(e)>=self.max_peptide_len):
+                        sys.exit('len(e)>=self.max_peptide_len:'+len(e))
                     branches.append(e)
 
                 for i, key in enumerate(branches_keys):
@@ -485,20 +486,20 @@ class Monte_Carlo_Double_Root_Tree:
                 batch_size = precursor.shape[0]
 
                 if(i==0 and (root.residue == '<' or root.residue == '>')): #First prediction
-                    branches=torch.zeros(batch_size, 0, dtype=torch.int64, device=model.decoder.device)
+                    branches=torch.zeros(batch_size, 0, dtype=torch.int64, device=model.peptide_decoder.device)
                     repeat_n=1
                 else:
                     branches = model.tokenizer.tokenize(branches)
-                    branches = branches.to(model.decoder.device)
+                    branches = branches.to(model.peptide_decoder.device)
                     self._utils.parse_var(branches)
 
                 precursors_n = einops.repeat(precursor, "B L -> (B S) L", S=repeat_n)
                 memories_n = einops.repeat(memories,  "B L V -> (S B) L V", S=repeat_n)
                 mem_masks_n = einops.repeat(mem_masks, "B L -> (S B) L", S=repeat_n)
 
-                precursors_n = precursors_n.to(model.decoder.device)
-                memories_n = memories_n.to(model.decoder.device)
-                mem_masks_n = mem_masks_n.to(model.decoder.device)
+                precursors_n = precursors_n.to(model.peptide_decoder.device)
+                memories_n = memories_n.to(model.peptide_decoder.device)
+                mem_masks_n = mem_masks_n.to(model.peptide_decoder.device)
 
                 '''
                 print('branches.shape', end=':')
@@ -511,7 +512,7 @@ class Monte_Carlo_Double_Root_Tree:
                 print(mem_masks_n.shape)
                 '''
 
-                logits = model.decoder(
+                logits = model.peptide_decoder(
                     tokens=branches,
                     memory=memories_n,
                     memory_key_padding_mask=mem_masks_n,
@@ -547,8 +548,8 @@ class Monte_Carlo_Double_Root_Tree:
 
                 # Sizes.
                 batch = len(leaves)  # B
-                length = self._pep_len + 1  # L
-                vocab = model.decoder.vocab_size + 1  # V
+                length = self.max_peptide_len + 1  # L
+                vocab = model.peptide_decoder.vocab_size + 1  # V
                 beam = model.n_beams  # S
                 print('B L V S:', batch, length, vocab, beam)
 
@@ -559,7 +560,7 @@ class Monte_Carlo_Double_Root_Tree:
                 scores = scores.type_as(memories)
 
                 tokens = torch.zeros(batch, length, beam, dtype=torch.int64)
-                tokens = tokens.to(model.decoder.device)
+                tokens = tokens.to(model.peptide_decoder.device)
 
                 # Create cache for decoded beams.
                 pred_cache = collections.OrderedDict((i, []) for i in range(batch))
@@ -569,11 +570,11 @@ class Monte_Carlo_Double_Root_Tree:
                 mem_masks_n = einops.repeat(mem_masks, "N I -> (N B) I", B=batch)
                 memories_n = einops.repeat(memories,  "N I E -> (N B) I E", B=batch)
 
-                precursors_n = precursors_n.to(model.decoder.device)
-                memories_n = memories_n.to(model.decoder.device)
-                mem_masks_n = mem_masks_n.to(model.decoder.device)
+                precursors_n = precursors_n.to(model.peptide_decoder.device)
+                memories_n = memories_n.to(model.peptide_decoder.device)
+                mem_masks_n = mem_masks_n.to(model.peptide_decoder.device)
 
-                (pred, return_tokens) = model.decoder(leaves, precursors_n, memories_n, mem_masks_n, partial=True)
+                (pred, return_tokens) = model.peptide_decoder(leaves, precursors_n, memories_n, mem_masks_n, partial=True)
 
                 return_tokens = einops.repeat(return_tokens, "B L -> B L S", S=beam)
 
@@ -595,7 +596,7 @@ class Monte_Carlo_Double_Root_Tree:
                 tokens = einops.rearrange(tokens, "B L S -> (B S) L")
                 scores = einops.rearrange(scores, "B L V S -> (B S) L V")
 
-                for step in range(pep_size, self._pep_len):
+                for step in range(pep_size, self.max_peptide_len):
                     # Terminate beams exceeding the precursor m/z tolerance and track
                     # all finished beams (either terminated or stop token predicted).
                     (
@@ -622,7 +623,7 @@ class Monte_Carlo_Double_Root_Tree:
                         break
 
                     # Update the scores.
-                    scores[~finished_beams, : step + 2, :], _ = model.decoder(
+                    scores[~finished_beams, : step + 2, :], _ = model.peptide_decoder(
                         tokens[~finished_beams, : step + 1],
                         precursors_n[~finished_beams, :],
                         memories_n[~finished_beams, :, :],
@@ -652,8 +653,6 @@ class Monte_Carlo_Double_Root_Tree:
                 torch.cuda.empty_cache()
 
         #print(self.__class__.__name__+ ' ' + sys._getframe().f_code.co_name + ' ended '+ '+'*100)
-        #self._utils.parse_var(perfect_tree)
-        #sys.exit(0)
         return(perfect_tree)
 
     def parse_subtree(self, tree=None):
@@ -1363,8 +1362,8 @@ class Monte_Carlo_Double_Root_Tree:
                 branches_dict = self.branches_arr[i]
                 for k,v in branches_dict.items():
                     e = root_residue_list_nohead + v
-                    if(len(e)>=self._pep_len):
-                        sys.exit('len(e)>=self._pep_len:'+len(e))
+                    if(len(e)>=self.max_peptide_len):
+                        sys.exit('len(e)>=self.max_peptide_len:'+len(e))
                     branches.append(e)
                     last_logits_indices.append(i - branches_arr_len)
 
@@ -1394,7 +1393,8 @@ class Monte_Carlo_Double_Root_Tree:
         repeat_n = repeat_n_arr[0]
 
         with torch.no_grad():
-            device = model.decoder.device
+            #device = model.decoder.device
+            device = model.peptide_decoder.device
 
             branches_tensor = model.tokenizer.tokenize(branches).to(device)
             precursors_tensor = precursors.to(device)
@@ -1405,11 +1405,21 @@ class Monte_Carlo_Double_Root_Tree:
             memories_n = einops.repeat(memories_tensor, "B L V -> (B S) L V", S=repeat_n)
             mem_masks_n = einops.repeat(mem_masks_tensor, "B L -> (B S) L", S=repeat_n)
 
-            logits = model.decoder(
+            precursors_mass_n = precursors_n[..., [0]]
+            precursors_charge_n = precursors_n[..., [1]]
+            #self._utils.parse_var(precursors_n)
+            #self._utils.parse_var(precursors_mass_n)
+            #self._utils.parse_var(precursors_charge_n)
+
+            global_token_n = model.precursor_encoder.forward_peptide(precursors_mass_n, precursors_charge_n)
+            #self._utils.parse_var(global_token_n)
+            #sys.exit()
+
+            logits = model.peptide_decoder(
                 tokens=branches_tensor,
                 memory=memories_n,
                 memory_key_padding_mask=mem_masks_n,
-                precursors=precursors_n
+                global_token=global_token_n
             )
 
             logits_last_dim = logits.shape[-1]

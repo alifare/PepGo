@@ -57,14 +57,13 @@ class MGFConverter(object):
         self._ptm_to_mass = None
         self.scan_table = None
 
-        self._replace_isoleucine_and_leucine_with_X = self._meta.configs['Model']['Peptide']['replace_isoleucine_and_leucine_with_X']
-        #self._replace_isoleucine_with_leucine = self._meta.configs['Model']['Peptide']['replace_isoleucine_with_leucine']
+        self._replace_isoleucine_and_leucine_with_X = self._meta.configs.Model.Peptide.get('replace_isoleucine_and_leucine_with_X')
         self.have_seen = dict()
 
         self._input_format = input_format
         self._output_format = output_format
 
-        self._allowed_max_ptm_on_one_residue = self._meta.configs['Model']['Peptide']['allowed_max_ptm_on_one_residue']
+        self._allowed_max_ptm_on_one_residue = self._meta.configs.Model.Peptide.get('allowed_max_ptm_on_one_residue')
 
         print('input_format',end=':\t')
         print(self._input_format)
@@ -1176,7 +1175,7 @@ class MGFConverter(object):
         return(total_peptide_num)
 
     def replace_ptm(self, seq):
-        model_ptms = self._meta.configs['PTMs'][self._output_format]
+        model_ptms = self._meta.configs.PTMs.get(self._output_format)
         seq_arr=seq.strip().split(',')
         tmp_arr=seq.strip().split(',')
         for i,r in enumerate(seq_arr):
