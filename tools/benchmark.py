@@ -498,135 +498,135 @@ class Benchmark:
         models = df['Model'].unique()
         species = df['Species'].unique()
         x = np.arange(len(species))
-        width = 0.15
+
+        # ===== 统一的柱宽参数（所有柱状图共用）=====
+        n_models = len(models)
+        group_width = 0.8  # 一个 species 组占的总宽度
+        bar_width = group_width / n_models  # 每根柱的槽位宽度
+        gap = 0.85  # 实际柱宽 = bar_width * gap，<1 即留缝
+        bar_w = bar_width * gap  # 实际绘制宽度
+        group_center = x + bar_width * (n_models - 1) / 2  # 组中心（通用）
 
         print(f"数据加载成功！")
         print(f"模型: {models}")
         print(f"物种: {species}")
-
         print(f"model_colors: {self.model_colors}")
 
         # ==================== 2. 绘制PeptideRecall分组柱状图 ====================
-
         fig, ax = plt.subplots(figsize=(14, 8))
 
         for i, model in enumerate(models):
             model_data = df[df['Model'] == model].set_index('Species').reindex(species)
-            ax.bar(x + i * width, model_data['PeptideRecall'], width,
-                   label=model, color=self.model_colors[model.split('_')[0]], edgecolor='black', linewidth=0.5)
+            ax.bar(x + i * bar_width, model_data['PeptideRecall'], bar_w,
+                   label=model, color=self.model_colors[model.split('_')[0]],
+                   edgecolor='black', linewidth=0.4)
 
         ax.set_xlabel('Species', fontsize=12, fontweight='bold')
         ax.set_ylabel('Peptide Recall', fontsize=12, fontweight='bold')
-        ax.set_title('Peptide Recall Comparison Across 9 Species (Grouped by Model)',
+        ax.set_title('Peptide Recall Comparison',
                      fontsize=14, fontweight='bold', pad=20)
-        ax.set_xticks(x + width * 2)
+        ax.set_xticks(group_center)
         ax.set_xticklabels(species, rotation=45, ha='right')
         ax.legend(title='Model', bbox_to_anchor=(1.05, 1), loc='upper left')
         ax.grid(axis='y', alpha=0.3, linestyle='--')
-        #ax.set_ylim(0, 0.8)
 
         plt.tight_layout()
         plt.savefig('peptide_recall_comparison.png', dpi=300, bbox_inches='tight')
-        #sys.exit()
 
         # ==================== 3. 绘制ResidueRecall分组柱状图 ====================
-
         fig, ax = plt.subplots(figsize=(14, 8))
 
         for i, model in enumerate(models):
             model_data = df[df['Model'] == model].set_index('Species').reindex(species)
-            ax.bar(x + i * width, model_data['ResidueRecall'], width,
-                   label=model, color=self.model_colors[model.split('_')[0]], edgecolor='black', linewidth=0.5)
+            ax.bar(x + i * bar_width, model_data['ResidueRecall'], bar_w,
+                   label=model, color=self.model_colors[model.split('_')[0]],
+                   edgecolor='black', linewidth=0.4)
 
         ax.set_xlabel('Species', fontsize=12, fontweight='bold')
         ax.set_ylabel('Residue Recall', fontsize=12, fontweight='bold')
-        ax.set_title('Residue Recall Comparison Across 9 Species (Grouped by Model)',
+        ax.set_title('Residue Recall Comparison',
                      fontsize=14, fontweight='bold', pad=20)
-        ax.set_xticks(x + width * 2)
+        ax.set_xticks(group_center)
         ax.set_xticklabels(species, rotation=45, ha='right')
         ax.legend(title='Model', bbox_to_anchor=(1.05, 1), loc='upper left')
         ax.grid(axis='y', alpha=0.3, linestyle='--')
-        #ax.set_ylim(0, 0.9)
 
         plt.tight_layout()
         plt.savefig('residue_recall_comparison.png', dpi=300, bbox_inches='tight')
 
         # ==================== 4. 绘制双指标对比图 ====================
-
         fig, axes = plt.subplots(1, 2, figsize=(16, 7))
 
         # 左图: PeptideRecall
         ax1 = axes[0]
         for i, model in enumerate(models):
             model_data = df[df['Model'] == model].set_index('Species').reindex(species)
-            ax1.bar(x + i * width, model_data['PeptideRecall'], width,
-                    label=model, color=self.model_colors[model.split('_')[0]], edgecolor='black', linewidth=0.5)
+            ax1.bar(x + i * bar_width, model_data['PeptideRecall'], bar_w,
+                    label=model, color=self.model_colors[model.split('_')[0]],
+                    edgecolor='black', linewidth=0.4)
 
         ax1.set_xlabel('Species', fontsize=11, fontweight='bold')
         ax1.set_ylabel('Peptide Recall', fontsize=11, fontweight='bold')
         ax1.set_title('(A) Peptide Recall', fontsize=12, fontweight='bold')
-        ax1.set_xticks(x + width * 2)
+        ax1.set_xticks(group_center)
         ax1.set_xticklabels(species, rotation=45, ha='right', fontsize=9)
         ax1.grid(axis='y', alpha=0.3, linestyle='--')
-        #ax1.set_ylim(0, 0.8)
 
         # 右图: ResidueRecall
         ax2 = axes[1]
         for i, model in enumerate(models):
             model_data = df[df['Model'] == model].set_index('Species').reindex(species)
-            ax2.bar(x + i * width, model_data['ResidueRecall'], width,
-                    label=model, color=self.model_colors[model.split('_')[0]], edgecolor='black', linewidth=0.5)
+            ax2.bar(x + i * bar_width, model_data['ResidueRecall'], bar_w,
+                    label=model, color=self.model_colors[model.split('_')[0]],
+                    edgecolor='black', linewidth=0.4)
 
         ax2.set_xlabel('Species', fontsize=11, fontweight='bold')
         ax2.set_ylabel('Residue Recall', fontsize=11, fontweight='bold')
         ax2.set_title('(B) Residue Recall', fontsize=12, fontweight='bold')
-        ax2.set_xticks(x + width * 2)
+        ax2.set_xticks(group_center)
         ax2.set_xticklabels(species, rotation=45, ha='right', fontsize=9)
         ax2.legend(title='Model', bbox_to_anchor=(1.05, 1), loc='upper left')
         ax2.grid(axis='y', alpha=0.3, linestyle='--')
-        #ax2.set_ylim(0, 0.9)
 
-        plt.suptitle('Model Performance Comparison Across 9 Species', fontsize=14, fontweight='bold', y=1.02)
+        # 左右两图 x 轴范围统一，species 严格对齐
+        x_left = x[0] - 0.4
+        x_right = x[-1] + group_width + 0.4
+        ax1.set_xlim(x_left, x_right)
+        ax2.set_xlim(x_left, x_right)
+
+        plt.suptitle('Model Performance Comparison',
+                     fontsize=14, fontweight='bold', y=1.02)
         plt.tight_layout()
         plt.savefig('combined_recall_comparison.png', dpi=300, bbox_inches='tight')
 
         # ==================== 5. 绘制热力图 ====================
-
         fig, axes = plt.subplots(1, 2, figsize=(14, 6))
 
-        # 准备透视表数据
         pivot_peptide = df.pivot(index='Model', columns='Species', values='PeptideRecall')
         pivot_residue = df.pivot(index='Model', columns='Species', values='ResidueRecall')
 
-        # PeptideRecall热力图
         im1 = axes[0].imshow(pivot_peptide.values, cmap='YlOrRd', aspect='auto', vmin=0.2, vmax=0.7)
         axes[0].set_xticks(range(len(species)))
         axes[0].set_xticklabels(species, rotation=45, ha='right')
         axes[0].set_yticks(range(len(models)))
         axes[0].set_yticklabels(models)
         axes[0].set_title('Peptide Recall Heatmap', fontsize=12, fontweight='bold')
-
-        # 添加数值标注
         for i in range(len(models)):
             for j in range(len(species)):
                 axes[0].text(j, i, f'{pivot_peptide.iloc[i, j]:.3f}',
                              ha="center", va="center", color="black", fontsize=8)
 
-        # ResidueRecall热力图
         im2 = axes[1].imshow(pivot_residue.values, cmap='YlOrRd', aspect='auto', vmin=0.4, vmax=0.8)
         axes[1].set_xticks(range(len(species)))
         axes[1].set_xticklabels(species, rotation=45, ha='right')
         axes[1].set_yticks(range(len(models)))
         axes[1].set_yticklabels(models)
         axes[1].set_title('Residue Recall Heatmap', fontsize=12, fontweight='bold')
-
-        # 添加数值标注
         for i in range(len(models)):
             for j in range(len(species)):
                 axes[1].text(j, i, f'{pivot_residue.iloc[i, j]:.3f}',
                              ha="center", va="center", color="black", fontsize=8)
 
-        # 添加colorbar
         plt.colorbar(im1, ax=axes[0], shrink=0.8)
         plt.colorbar(im2, ax=axes[1], shrink=0.8)
 
@@ -637,8 +637,7 @@ class Benchmark:
         # 打印统计信息
         print("\n各模型平均性能:")
         print(df.groupby('Model')[['PeptideRecall', 'ResidueRecall']].mean())
-        return(df)
-
+        return df
 
 def main():
     parser = argparse.ArgumentParser(description="Benchmarking")

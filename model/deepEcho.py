@@ -310,12 +310,6 @@ class PrecursorEncoder(nn.Module):
             torch.nn.LayerNorm(self.d_model),
         )
 
-        #Debugging===========================================================================
-        # 旧版 PeptideDecoder 里的 mass_encoder / charge_encoder 搬到这里
-        self.charge_encoder_casanovo = torch.nn.Embedding(self.max_charge, self.d_model)
-        self.mass_encoder_casanovo = FloatEncoder(self.d_model)
-        #Debugging===========================================================================
-
     # ---------- 共享底层 ----------
     def encode_base(self, precursors_mass, precursors_charge):
         """
@@ -424,15 +418,20 @@ class PeakEncoder(nn.Module):
             trainable = self.fourier_trainable
         )
 
-        # ========== 傅里叶特征编码器 for echo ==========
-        self.fourier_echo = FourierFeatures(
-            strategy = self.fourier_strategy,
-            num_freqs = self.echo_fourier_num_freqs,
-            fourier_power = self.echo_fourier_power,
-            x_min = self.echo_min_mz,
-            x_max = self.echo_max_mz,
-            trainable = self.fourier_trainable
-        )
+        # ========== 傅里叶特征编码器 for echo（use_echo 总开关） ==========
+        # use_echo=False 时不构造，避免无用 buffer 进入 state_dict、
+        # 也避免 echo 配置不完整时在构造期触发 FourierFeatures 的 assert。
+        if self.use_echo:
+            self.fourier_echo = FourierFeatures(
+                strategy = self.fourier_strategy,
+                num_freqs = self.echo_fourier_num_freqs,
+                fourier_power = self.echo_fourier_power,
+                x_min = self.echo_min_mz,
+                x_max = self.echo_max_mz,
+                trainable = self.fourier_trainable
+            )
+        else:
+            self.fourier_echo = None
 
         # ========== 傅里叶特征编码器 for intensity ==========
         self.fourier_intensity = FourierFeatures(
@@ -471,7 +470,7 @@ class PeakEncoder(nn.Module):
         mz = X[..., [0]]
         intensity = X[..., [1]]
         mz_fourier = self.fourier_mz(mz)
-        echo_fourier = self.fourier_echo(mz) if self.use_echo else None
+        echo_fourier = self.fourier_echo(mz) if self.fourier_echo is not None else None
         intensity_fourier = self.fourier_intensity(intensity)
 
         mz_fourier_ff = self.ff_fourier_mz(mz_fourier)
@@ -485,6 +484,7 @@ class PeakDecoder(torch.nn.Module):
     def __init__(self, configs=None):
         super().__init__()
         self._configs = configs
+        self._utils = UTILS()
 
         self.peak_max_mz = self._configs.Model.Architecture.get('peak_max_mz')
         self.hot_mz_bin_size = self._configs.Model.Architecture.get('hot_mz_bin_size')
@@ -508,17 +508,6 @@ class PeakDecoder(torch.nn.Module):
             bias=True
         )
 
-        # 强度预测头（分类）
-        self.ff_out_intens = FeedForward(
-            in_dim=self.d_model,
-            hidden_dim=self.d_model,
-            out_dim=self.num_hot_classes(max_val=1.0, bin_size=0.05),  # 20 个强度 bin (0-1, 0.05步长)
-            depth=1,
-            act_last=False,
-            dropout=self.dropout,
-            bias=False
-        )
-
     def num_hot_classes(self, max_val: float, bin_size: float) -> int:
         num_classes = max_val / bin_size
         assert num_classes == int(num_classes)
@@ -535,12 +524,6 @@ class PeakDecoder(torch.nn.Module):
         for i, m in enumerate(special_masks):
             classes[m] = self.num_classes + i
         return classes
-
-    def to_hot(self, vals: torch.Tensor, dtype=torch.double):
-        """ Assumes that last dimension of mzs is singleton. """
-        classes = self.to_classes(vals)
-        hots = F.one_hot(classes, num_classes=self.num_classes)
-        return hots.squeeze(dim=-2).to(dtype)
 
     def forward(self, x):
         return self.ff_out(x)
@@ -767,11 +750,15 @@ class FocalLoss(nn.Module):
         if not self.binary:
             # log_softmax 数值稳定：内部减 max，不产生 -inf
             log_p = F.log_softmax(inputs, dim=-1)               # (..., C)
-            target_idx = torch.argmax(targets, dim=-1)          # (...)
-            # gather 一次拿到 target 类的 log 概率（在 log 域稳定），
-            # 直接取负号即为 cross-entropy；比 `nll_loss(transpose(...))`
-            # 对任意维度输入都更鲁棒，且下面 focal term 复用同一 `log_p_t`
-            # 避免了两次 gather。
+            if targets.dim() == inputs.dim() - 1:
+                # 已是 index，直接使用
+                target_idx = targets.long()
+            else:
+                target_idx = torch.argmax(targets, dim=-1)          # (...)
+                # gather 一次拿到 target 类的 log 概率（在 log 域稳定），
+                # 直接取负号即为 cross-entropy；比 `nll_loss(transpose(...))`
+                # 对任意维度输入都更鲁棒，且下面 focal term 复用同一 `log_p_t`
+                # 避免了两次 gather。
             log_p_t = log_p.gather(-1, target_idx.unsqueeze(-1)).squeeze(-1)  # (...)
             loss = -log_p_t                                                  # (...)
 
@@ -825,7 +812,7 @@ class MultiheadAttention(nn.Module):
     MultiheadAttention module
     Learned a lot from https://github.com/pytorch/fairseq/blob/master/fairseq/modules/multihead_attention.py
     """
-    def __init__(self, configs, mhatype='regular'):
+    def __init__(self, configs):
         super().__init__()
         self._utils = UTILS()
         self._configs = configs
@@ -835,12 +822,12 @@ class MultiheadAttention(nn.Module):
 
         self.use_transformer_bias = self._configs.Model.Architecture.get('use_transformer_bias')
         self.attn_mech = self._configs.Model.Architecture.get('attn_mech')
+        self.use_echo = self._configs.Model.Architecture.get('use_echo')
         self.d_echo_params = self._configs.Model.Architecture.get('d_echo_params')
         self.echo_fourier_num_freqs = self._configs.Model.Architecture.get('echo_fourier_num_freqs')
 
-        self.mhatype = mhatype
-        assert self.mhatype in {'regular', 'ref'}, \
-            f"mhatype must be 'regular' or 'ref', got '{self.mhatype}'"
+        assert self.attn_mech == 'dot-product', \
+            f"attn_mech must be 'dot-product', got '{self.attn_mech}'"
 
         if self.d_model % self.n_heads != 0:
             raise ValueError('Required: d_model % n_heads == 0.')
@@ -853,10 +840,12 @@ class MultiheadAttention(nn.Module):
         if self.use_transformer_bias:
             self.biases = torch.nn.Parameter(torch.Tensor(4 * self.d_model))
 
-        if(self.d_echo_params and self.mhatype=='regular'):
+        if (self.use_echo and self.d_echo_params):
             expected = 2 * self.echo_fourier_num_freqs  # funcs='both' 时为 2×
             assert self.d_echo_params == expected, f"d_echo_params ({self.d_echo_params}) must equal echo_fourier feature dim ({expected})"
-            self.lin_echo = nn.Linear(self.d_echo_params, self.n_heads, bias=False)
+            self.linear_echo = nn.Linear(self.d_echo_params, self.n_heads, bias=False)
+        else:
+            self.linear_echo = None
 
         # initializing
         # If we do Xavier normal initialization, std = sqrt(2/(2D))
@@ -868,20 +857,14 @@ class MultiheadAttention(nn.Module):
         if self.use_transformer_bias:
             nn.init.constant_(self.biases, 0.)
 
-        if self.attn_mech == 'additive_v':
-            self.additive_v = torch.nn.Parameter(torch.Tensor(self.n_heads, self.head_dim))
-            nn.init.normal_(self.additive_v, mean=mean, std=std)
-
     def forward(self, q, k, v, mask, echo_fourier=None, do_proj_qkv=True):
         """
-        TODO: document shapes.
+        Multi-head attention forward using F.scaled_dot_product_attention.
 
-        :param q:
-        :param k:
-        :param v:
-        :param mask:
-        :param do_proj_qkv:
-        :return:
+        - QK^T + scale + mask + softmax + dropout 融合进单个 SDPA kernel，
+          降低中间张量物化（RTX 2080 / sm_75 走 mem-efficient backend）。
+        - 返回值第二项 att_weights 恒为 None（SDPA 内部消费），
+          调用方 `h, _ = att(...)` 已丢弃该值，保持接口兼容。
         """
         bs, n, d = q.size()
         _, n_k, _ = k.size()
@@ -897,41 +880,43 @@ class MultiheadAttention(nn.Module):
         k = _split_heads(k)
         v = _split_heads(v)
 
-        if self.attn_mech == 'dot-product':
-            att_weights = torch.einsum('bhnd,bhdm->bhnm', q, k.transpose(-2, -1))
-        elif self.attn_mech == 'additive_v' or self.attn_mech == 'additive_fixed':
-            att_weights = (q.unsqueeze(-2) - k.unsqueeze(-3))
-            if self.attn_mech == 'additive_v':
-                att_weights = (att_weights * self.additive_v.unsqueeze(0).unsqueeze(2).unsqueeze(3))
-            att_weights = att_weights.sum(dim=-1)
-        else:
-            raise NotImplementedError(f'"{self.attn_mech}" attention mechanism is not implemented.')
-        att_weights = att_weights * self.scale
+        # 构造单张 float attn_mask，同时承载 echo_bias 与 padding mask：
+        #   logits_eff = (QK^T / sqrt(d_head)) + attn_mask
+        #   attn_mask = echo_bias  叠加  padding 位置填 finfo(dtype).min
+        attn_mask = None
 
         if echo_fourier is not None:
-            if self.mhatype == 'ref':
-                raise ValueError("ref attention should not receive echoes")
-            if self.d_echo_params:
-                p = self.lin_echo(echo_fourier).permute(0, 2, 1)  # (b, n_heads, n)
-                att_bias = p.unsqueeze(-1) - p.unsqueeze(-2)  # (b, n_heads, n, n) 广播
+            if self.linear_echo is not None:
+                p = self.linear_echo(echo_fourier).permute(0, 2, 1)        # (b, n_heads, n)
+                attn_mask = p.unsqueeze(-1) - p.unsqueeze(-2)           # (b, n_heads, n, n)
             else:
-                s = echo_fourier.sum(-1) / (echo_fourier.shape[-1] ** 0.5)  # (b, n)
-                att_bias = s.unsqueeze(1).unsqueeze(-1) - s.unsqueeze(1).unsqueeze(-2)
-
-            att_weights = att_weights + att_bias
+                s = echo_fourier.sum(-1) / (echo_fourier.shape[-1] ** 0.5)   # (b, n)
+                attn_mask = s.unsqueeze(1).unsqueeze(-1) - s.unsqueeze(1).unsqueeze(-2)
 
         if mask is not None:
-            att_weights.masked_fill_(mask.unsqueeze(1).unsqueeze(2), -1e9)
+            if attn_mask is None:
+                attn_mask = torch.zeros(
+                    bs, self.n_heads, n, n_k, dtype=q.dtype, device=q.device
+                )
+            attn_mask = attn_mask.masked_fill(
+                mask.unsqueeze(1).unsqueeze(2),
+                torch.finfo(attn_mask.dtype).min,
+            )
 
-        att_weights = F.softmax(att_weights, dim=-1)
-        att_weights = F.dropout(att_weights, p=self.dropout, training=self.training)
-        _att_weights = att_weights.reshape(-1, n, n_k)
+        # F.scaled_dot_product_attention 期望 (b, n_heads, n, head_dim)，
+        # _split_heads 的输出正是该布局，可直接传入。
+        output = F.scaled_dot_product_attention(
+            q, k, v,
+            attn_mask=attn_mask,
+            dropout_p=self.dropout if self.training else 0.0,
+            scale=self.scale,
+        )
 
-        output = torch.bmm(_att_weights, v.reshape(bs * self.n_heads, -1, self.head_dim))
-        output = output.reshape(bs, self.n_heads, n, self.head_dim).transpose(1, 2).reshape(bs, n, -1)
+        # (b, n_heads, n, head_dim) -> (b, n, d_model)
+        output = output.transpose(1, 2).reshape(bs, n, self.d_model)
         output = self.proj_o(output)
 
-        return output, att_weights
+        return output, None
 
     def proj_qkv(self, q, k, v):
         qkv_same = q.data_ptr() == k.data_ptr() == v.data_ptr()

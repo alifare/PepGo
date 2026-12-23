@@ -1,7 +1,7 @@
 import os
 import sys
 import re
-import pprint as pp
+from pprint import pprint
 import numpy as np
 import h5py, hdf5plugin
 import random
@@ -391,7 +391,7 @@ class MGFConverter(object):
                     else:
                         mgf.write(spectra_buffer, f, key_order = ['title', 'pepmass', 'charge', 'scans', 'rtinseconds'])
 
-    def convert_MassiveKB_to_InstaNovo(self, mgf_file, output_prefix=None, dryrun=False):
+    def convert_MassIVE_KB_to_InstaNovo(self, mgf_file, output_prefix=None, dryrun=False):
         if(output_prefix is None):
             base_path = Path(mgf_file)
         else:
@@ -403,7 +403,7 @@ class MGFConverter(object):
 
         return(InstaNovo_mgf_file)
 
-    def convert_MassiveKB_to_PrimeNovo(self, mgf_file, PrimeNovo_mgf_file, remove_charge_sign=False, dryrun=False):
+    def convert_MassIVE_KB_to_PrimeNovo(self, mgf_file, PrimeNovo_mgf_file, remove_charge_sign=False, dryrun=False):
         print('raw_mgf',end=':\t')
         print(mgf_file)
         print('PrimeNovo_mgf',end=':\t')
@@ -424,7 +424,7 @@ class MGFConverter(object):
                     return 'CHARGE='+str(param_value)
         return 'CHARGE='+str(param_value)
 
-    def convert_MassiveKB_to_PointNovo(self, mgf_file, output_prefix=None, dryrun=False):
+    def convert_MassIVE_KB_to_PointNovo(self, mgf_file, output_prefix=None, dryrun=False):
         if(output_prefix):
             base_path = Path(output_prefix)
         else:
@@ -676,7 +676,7 @@ class MGFConverter(object):
             f_in.close()
             f_out_f1.close()
 
-    def convert_MassiveKB_to_CasanovoMGF(self, mgf_file, casanovomgf_file=None, dryrun=False):
+    def convert_MassIVE_KB_to_CasanovoMGF(self, mgf_file, casanovomgf_file=None, dryrun=False):
         if(not casanovomgf_file):
             casanovomgf_file=mgf_file+'.casanovo.mgf'
         if(dryrun):
@@ -710,6 +710,7 @@ class MGFConverter(object):
 
         f_out = open(spec_file, 'w')
         f_out.write('#Scans\tPeptide\tMass\tCharge\tRTinseconds\tIons(mz:intensity)\n')
+
 
         # 根据文件扩展名选择打开方式
         file_handle = None
@@ -861,7 +862,8 @@ class MGFConverter(object):
             return(spec_file)
 
         f_out=open(spec_file, 'w')
-        f_out.write('#Scans\tPeptide\tMass\tCharge\tRTinseconds\tIons(mz:intensity)\n')
+        #f_out.write('#Scans\tPeptide\tMass\tCharge\tRTinseconds\tIons(mz:intensity)\n')
+        f_out.write('#Scan\tPeptide\tMass\tCharge\tMZ\tRTinseconds\tIons(mz:intensity)\n')
 
         with MGF(mgf_file, convert_arrays=False, dtype=object) as reader:
             for spectrum in reader:
@@ -879,7 +881,7 @@ class MGFConverter(object):
                 it_array = spectrum['intensity array']
                 assert len(mz_array) == len(it_array), 'Length of mz array and intensity array mismatch!'
 
-                scans = spectrum['params'].get('scans', None)
+                scan = spectrum['params'].get('scans', None)
                 charge = int(spectrum['params']['charge'][0])
 
                 pepmass = spectrum['params']['pepmass'][0]
@@ -889,20 +891,21 @@ class MGFConverter(object):
                 for mz, it in zip(mz_array, it_array):
                     peaks.append(str(mz)+':'+str(it))
                 peaks=','.join(peaks)
-                output_line = [str(scans), tokenized_seq, str(precursor_mass), str(charge), '-', peaks]
+                output_line = [str(scan), tokenized_seq, str(precursor_mass), str(charge), str(pepmass), '-', peaks]
+
                 f_out.write('\t'.join(output_line) + '\n')
         f_out.close()
 
         return(spec_file)
 
-    def convert_MassiveKB_to_PepGo(self, mgf_file, spec_file=None, dryrun=False, preprocess=False):
+    def convert_MassIVE_KB_to_PepGo(self, mgf_file, spec_file=None, dryrun=False, preprocess=False):
         if(not spec_file):
             spec_file=mgf_file+'.spec'
         if(dryrun):
             return(spec_file)
 
         f_out=open(spec_file, 'w')
-        f_out.write('#Scan\tPeptide\tMass\tCharge\tRTinseconds\tIons(mz:intensity)\n')
+        f_out.write('#Scan\tPeptide\tMass\tCharge\tMZ\tRTinseconds\tIons(mz:intensity)\n')
 
         with MGF(mgf_file, convert_arrays=False, dtype=object) as reader:
             for spectrum in reader:
@@ -910,6 +913,8 @@ class MGFConverter(object):
                     spectrum = self._meta.preprocess_spectrum(spectrum)
                 if(spectrum is None):
                     continue
+
+                #pprint(spectrum)
 
                 seq = spectrum['params']['seq']
                 tokenized_seq, max_ptm_on_one_residue = self.modify_seq_to_format(seq)
@@ -935,7 +940,7 @@ class MGFConverter(object):
                 for mz, it in zip(mz_array, it_array):
                     peaks.append(str(mz)+':'+str(it))
                 peaks=','.join(peaks)
-                output_line = [str(scan), tokenized_seq, str(precursor_mass), str(charge), '-', peaks]
+                output_line = [str(scan), tokenized_seq, str(precursor_mass), str(charge), str(pepmass), '-', peaks]
                 f_out.write('\t'.join(output_line) + '\n')
         f_out.close()
         return(spec_file)

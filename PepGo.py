@@ -92,27 +92,27 @@ def main():
             mgf_converter.readin_mass_scan_table(args.scan_table)
 
         if(args.informat=='MassIVE_KB' and args.outformat=='Casanovo'):
-            casanovomgf_file = mgf_converter.convert_MassiveKB_to_CasanovoMGF(args.input, casanovomgf_file=args.output)
+            casanovomgf_file = mgf_converter.convert_MassIVE_KB_to_CasanovoMGF(args.input, casanovomgf_file=args.output)
         elif (args.informat == '9species' and args.outformat == 'Casanovo'):
             casanovomgf_file = mgf_converter.convert_9species_to_MGF(input_mgf_file=args.input, output_mgf_file=args.output)
 
         elif(args.informat=='MassIVE_KB' and args.outformat=='PointNovo'):
-            PointNovo_mgf_file, PointNovo_csv_file = mgf_converter.convert_MassiveKB_to_PointNovo(args.input, output_prefix=args.output)
+            PointNovo_mgf_file, PointNovo_csv_file = mgf_converter.convert_MassIVE_KB_to_PointNovo(args.input, output_prefix=args.output)
         elif(args.informat == '9species' and args.outformat == 'PointNovo'):
             PointNovo_mgf_file, PointNovo_csv_file = mgf_converter.convert_9species_to_PointNovo(args.input, output_prefix=args.output)
 
         elif(args.informat=='MassIVE_KB' and args.outformat == 'PrimeNovo'):
-            PointNovo_mgf_file = mgf_converter.convert_MassiveKB_to_PrimeNovo(mgf_file=args.input, PrimeNovo_mgf_file=args.output, remove_charge_sign=False)
+            PointNovo_mgf_file = mgf_converter.convert_MassIVE_KB_to_PrimeNovo(mgf_file=args.input, PrimeNovo_mgf_file=args.output, remove_charge_sign=False)
         elif(args.informat == '9species' and args.outformat == 'PrimeNovo'):
             PointNovo_mgf_file = mgf_converter.convert_9species_to_PrimeNovo(input_mgf_file=args.input, output_mgf_file=args.output, remove_charge_sign=False)
 
         elif(args.informat=='MassIVE_KB' and args.outformat == 'InstaNovo'):
-            InstaNovo_mgf_file = mgf_converter.convert_MassiveKB_to_InstaNovo(mgf_file=args.input, output_prefix=args.output)
+            InstaNovo_mgf_file = mgf_converter.convert_MassIVE_KB_to_InstaNovo(mgf_file=args.input, output_prefix=args.output)
         elif (args.informat == '9species' and args.outformat == 'InstaNovo'):
             casanovomgf_file = mgf_converter.convert_9species_to_MGF(input_mgf_file=args.input, output_mgf_file=args.output)
 
         elif(args.informat=='MassIVE_KB' and args.outformat=='PepGo'):
-            spec_file = mgf_converter.convert_MassiveKB_to_PepGo(args.input, spec_file=args.output, preprocess=True)
+            spec_file = mgf_converter.convert_MassIVE_KB_to_PepGo(args.input, spec_file=args.output, preprocess=False)
         elif(args.informat=='9species' and args.outformat=='PepGo'):
             spec_file = mgf_converter.convert_9SpeciesMGF_to_PepGo(args.input, preprocess=True, spec_file=args.output)
             mgf_converter.convert_spec_to_h5(spec_file)

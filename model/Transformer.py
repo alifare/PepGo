@@ -48,8 +48,11 @@ class Transformer(pl.LightningModule):
         self.train_learning_rate = self._configs.Model.Train.get('learning_rate')
         self.train_weight_decay = self._configs.Model.Train.get('weight_decay')
 
+        self.warmup_ratio = self._configs.Model.Basic.get('warmup_ratio')
         self.warmup_iters = self._configs.Model.Basic.get('warmup_iters')
         self.cosine_schedule_period_iters = self._configs.Model.Basic.get('cosine_schedule_period_iters')
+
+        #self._utils.parse_var(self.cosine_schedule_period_iters, 'self.cosine_schedule_period_iters')
 
         self.max_peptide_len = self._configs.Model.Peptide.get('max_peptide_len')
         self.max_mz = self._configs.Model.Peak.get('max_mz')
@@ -92,7 +95,7 @@ class Transformer(pl.LightningModule):
 
         self.mz_masking_loss = FocalLoss(
             gamma=self.focal_loss_gamma,
-            return_softmax_out=True,
+            return_softmax_out=False,
         )
 
         self.stop_token = self.tokenizer.stop_int
@@ -104,10 +107,6 @@ class Transformer(pl.LightningModule):
     @property
     def device(self) -> torch.device:
         return next(self.parameters()).device
-
-    #@property
-    #def train_sizes(self):
-    #    return(self.train_batch_size, self.valid_batch_size, self.test_batch_size)
 
     def setup(self, stage: str = None):
         """
@@ -132,7 +131,7 @@ class Transformer(pl.LightningModule):
 
     def configure_optimizers(self):
         # 创建优化器
-        if self._mode=='pretrain':
+        if self._mode == 'pretrain':
             optimizer = torch.optim.Adam(
                 list(self.spectrum_encoder.parameters())
                 + list(self.precursor_encoder.parameters())
@@ -144,14 +143,36 @@ class Transformer(pl.LightningModule):
             optimizer = torch.optim.Adam(
                 self.parameters(),
                 lr=self.train_learning_rate,
-                weight_decay=self.train_weight_decay
+                weight_decay=self.train_weight_decay,
             )
 
-        # 创建调度器
+        # ===== 由 total_steps + warmup_ratio 推导 =====
+        total_steps = int(self.trainer.estimated_stepping_batches)
+        if total_steps <= 0:
+            total_steps = 1
+        #self._utils.parse_var(total_steps, 'B')
+
+        # warmup：显式配置优先，否则用 ratio 推导
+        if self.warmup_iters is None:
+            if not (0.0 <= self.warmup_ratio < 1.0):
+                raise ValueError(f"warmup_ratio must be in [0, 1), got {self.warmup_ratio!r}")
+            warmup_iters = max(1, int(round(total_steps * self.warmup_ratio)))
+            self.warmup_iters = int(warmup_iters)
+
+        # cosine_schedule_period_iters 周期：显式配置优先，否则 = total_steps
+        if self.cosine_schedule_period_iters is None:
+            self.cosine_schedule_period_iters = int(total_steps)
+
+        logger.info(
+            "LR schedule: total_steps=%d, warmup_iters=%d (ratio=%.4f), cosine_schedule_period_iters=%d",
+            total_steps, self.warmup_iters, self.warmup_iters / max(total_steps, 1), self.cosine_schedule_period_iters,
+        )
+
+        # ===== 调度器 =====
         lr_scheduler = CosineWarmupScheduler(
             optimizer,
             warmup_iters=self.warmup_iters,
-            cosine_schedule_period_iters=self.cosine_schedule_period_iters
+            cosine_schedule_period_iters=self.cosine_schedule_period_iters,
         )
 
         return [optimizer], {"scheduler": lr_scheduler, "interval": "step"}
@@ -296,35 +317,30 @@ class Transformer(pl.LightningModule):
 
         masked_spectra, mask = self.generate_mask(spectra, mode=mask_mode)
 
-        if (self._encoder_type == 'Casanovo'):
-            memories, _, _ = self.spectrum_encoder(masked_spectra, precursors_charge)
-        elif (self._encoder_type == 'DreaMS'):
-            pass
-        elif (self._encoder_type == 'my'):
-            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
-            memories, mem_masks, _ = self.spectrum_encoder(masked_spectra, spectrum_cond)
+        spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
+        memories, mem_masks, _ = self.spectrum_encoder(masked_spectra, spectrum_cond)
 
         masked_embs = memories[mask]
         real = spectra[mask]
 
         pred_mz = self.peak_decoder(masked_embs)
-        real_mz = self.peak_decoder.to_hot(real[..., [0]])
+        real_mz = self.peak_decoder.to_classes(real[..., [0]]).squeeze(-1)
+        mz_loss = self.mz_masking_loss(pred_mz, real_mz)
 
-        mz_loss, _ = self.mz_masking_loss(pred_mz, real_mz)
-
-        n_valid = mask.sum().clamp(min=1)
-        if mask.sum() == 0:
-            self.print(f"⚠️ {mode}: mask.sum() == 0, loss=0 被跳过")
-        loss = mz_loss.sum() / n_valid
+        n_mask = mask.sum()
+        if n_mask.item() == 0:
+            logger.warning(f"⚠️ {mode}: mask.sum() == 0, skip this batch")
+            return None
+        loss = mz_loss.sum() / n_mask.clamp(min=1)
 
         self.log(
-            f"{mode}_mz_loss",
-                loss.detach(),
-                on_step=True,
-                on_epoch=True,
-                sync_dist=True,
-                batch_size=current_batch_size,
-                prog_bar=True
+        f"{mode}_mz_loss",
+            loss.detach(),
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+            batch_size=current_batch_size,
+            prog_bar=True
         )
         return loss
 
@@ -347,13 +363,8 @@ class Transformer(pl.LightningModule):
         spectra, precursors, tokens, charges, precursors_mass, precursors_charge, precursors_mz = self._process_batch(batch, datatype='labeled')
         current_batch_size = spectra.shape[0]
 
-        if (self._encoder_type == 'Casanovo'):
-            memories, mem_masks, _ = self.spectrum_encoder(spectra, precursors_charge)
-        elif (self._encoder_type == 'DreaMS'):
-            pass
-        elif (self._encoder_type == 'my'):
-            spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
-            memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
+        spectrum_cond = self.precursor_encoder.forward_spectrum(precursors_mass, precursors_charge)
+        memories, mem_masks, _ = self.spectrum_encoder(spectra, spectrum_cond)
 
         global_token = self.precursor_encoder.forward_peptide(precursors_mass, precursors_charge)
         scores = self.peptide_decoder(
@@ -503,7 +514,7 @@ class Transformer(pl.LightningModule):
 
             logger.info(msg, *vals)
 
-class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
+class CosineWarmupScheduler_old(torch.optim.lr_scheduler._LRScheduler):
     """
     Learning rate scheduler with linear warm-up followed by cosine
     shaped decay.
@@ -538,5 +549,39 @@ class CosineWarmupScheduler(torch.optim.lr_scheduler._LRScheduler):
 
         if epoch <= self.warmup_iters:
             lr_factor *= epoch / max(self.warmup_iters, 1)
+
+        return lr_factor
+
+class CosineWarmupScheduler(torch.optim.lr_scheduler.LRScheduler):
+    """
+    Linear warm-up followed by cosine-shaped (half period) decay.
+
+    lr(t) = base_lr * warmup(t) * cosine(t)
+      warmup(t) = (t + 1) / warmup_iters    for t < warmup_iters, else 1
+      cosine(t) = 0.5 * (1 + cos(pi * min(t, period) / period))
+    """
+    def __init__(self, optimizer, warmup_iters: int, cosine_schedule_period_iters: int):
+        if isinstance(warmup_iters, bool) or not isinstance(warmup_iters, numbers.Integral) or warmup_iters < 0:
+            raise TypeError(f"warmup_iters must be a non-negative int, got {warmup_iters!r}")
+        if isinstance(cosine_schedule_period_iters, bool) or not isinstance(cosine_schedule_period_iters,
+                                                                            numbers.Integral) or cosine_schedule_period_iters <= 0:
+            raise TypeError(
+                f"cosine_schedule_period_iters must be a positive int, "
+                f"got {cosine_schedule_period_iters!r}"
+            )
+        self.warmup_iters = int(warmup_iters)
+        self.cosine_schedule_period_iters = int(cosine_schedule_period_iters)
+        super().__init__(optimizer)
+
+    def get_lr(self):
+        lr_factor = self.get_lr_factor(epoch=self.last_epoch)
+        return [base_lr * lr_factor for base_lr in self.base_lrs]
+
+    def get_lr_factor(self, epoch: int) -> float:
+        progress = min(epoch, self.cosine_schedule_period_iters) / self.cosine_schedule_period_iters
+        lr_factor = 0.5 * (1.0 + np.cos(np.pi * progress))
+
+        if self.warmup_iters > 0 and epoch < self.warmup_iters:
+            lr_factor *= (epoch + 1) / self.warmup_iters  # +1：避免第 0 步 lr=0 空转
 
         return lr_factor
