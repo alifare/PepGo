@@ -204,8 +204,6 @@ class MODEL:
         self.num_workers = self._configs.Model.Basic.get('num_workers')
         self.predict_num_workers = self._configs.Model.Predict.get('num_workers')
 
-        self.train_every_n_epochs = self._configs.Model.Train.get('every_n_epochs')
-        self.pretrain_every_n_epochs = self._configs.Model.Pretrain.get('every_n_epochs')
         self.devices = self._configs.Model.Basic.get('devices')
         self.accelerator = self._configs.Model.Basic.get('accelerator')
         self.log_metrics = self._configs.Model.Basic.get('log_metrics')
@@ -543,7 +541,7 @@ class MODEL:
             last_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
                 filename=self.current_datetime + '-pretrained-encoder-last-{epoch:02d}-{pretrain_val_mz_loss:.4f}',  # 加 'last-' 前缀区分
-                every_n_epochs=self.pretrain_every_n_epochs,
+                every_n_epochs=1,
                 save_top_k=1,  # 关键：设为1，保存每个epoch的最新状态
                 monitor=None,  # monitor=None 时，save_top_k=1 的行为是保存最后一个epoch
                 save_last='link',  # 创建 last.ckpt 符号链接指向刚刚保存的动态文件
@@ -554,7 +552,7 @@ class MODEL:
             best_cb = ModelCheckpoint(
                 dirpath=checkpoints_dir,
                 filename=self.current_datetime + "-best-{epoch:02d}-{step}-{valid_CELoss:.4f}",  # 加 best- 前缀
-                every_n_epochs=self.train_every_n_epochs,
+                every_n_epochs=self.every_n_epochs,
                 monitor="valid_CELoss",
                 mode="min",
                 save_top_k=1,
@@ -568,7 +566,7 @@ class MODEL:
                 save_top_k=1,  # 只保留最新的一个动态命名文件
                 monitor=None,  # monitor=None 时，save_top_k=1 保存“最后一个 epoch”的状态
                 save_last='link',  # 关键：创建 last.ckpt 符号链接指向该文件
-                every_n_epochs=self.train_every_n_epochs,
+                every_n_epochs=1,
                 enable_version_counter=False,
             )
         else:
@@ -755,11 +753,8 @@ class MODEL:
             ckpt_path = self._resolve_ckpt_path(mode, model_dir, ckpt_path, 'best.ckpt')
             ckpt_hparams, state_dict = self._load_ckpt(mode, ckpt_path)
 
-            # predict 的 mode 由 ckpt 决定
-            ckpt_mode = ckpt_hparams.get('mode', mode)
-
             init_model = Transformer(
-                mode=ckpt_mode,
+                mode=mode,
                 configs=self._configs,
                 meta=self._meta,
             )
@@ -768,7 +763,8 @@ class MODEL:
             except RuntimeError as e:
                 raise RuntimeError(f"[predict] failed to load {ckpt_path}: {e}") from e
 
-            logger.info(f"[predict] loaded checkpoint (ckpt_mode={ckpt_mode})")
+            ckpt_mode = ckpt_hparams.get('mode', mode)
+            logger.info(f"[predict] loaded checkpoint; ckpt_mode={ckpt_mode}, current_mode={mode}")
 
         else:
             raise ValueError(f"The mode must be one of pretrain/train/finetune/predict, got {mode!r}")

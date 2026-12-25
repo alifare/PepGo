@@ -54,7 +54,7 @@
 			"echo_fourier_power": 1.0,
 			"focal_loss_gamma": 5,
 			"hot_mz_bin_size": 0.5,
-			"mask_ratio": 0.2
+			"mask_ratio": 0.3
 		},
 		"Basic": {
 			"devices": "auto",
@@ -76,14 +76,13 @@
 			"every_n_epochs": 1,
 			"pin_memory": true,
 			"persistent_workers": true,
-    		"prefetch_factor": 4
+    		"prefetch_factor": 4,
+			"weight_decay": 1e-5
 		},
 		"Train":{
-			"max_epochs": 150,
-			"freeze_encoder": false,
+			"max_epochs": 10,
 			"save_top_k":1,
-			"learning_rate": 5e-4,
-			"weight_decay": 1e-5,
+			"train_learning_rate": 5e-4,
 			"train_label_smoothing": 0.01,
 			"log_every_n_steps": 10,
 			"train_batch_size": 80,
@@ -91,12 +90,16 @@
 			"test_batch_size": 1
 		},
 		"Pretrain": {
-			"max_epochs":150,
-			"pretrain_batch_size": 70,
-			"prevalid_batch_size": 70,
+			"max_epochs":10,
+			"pretrain_batch_size": 80,
+			"prevalid_batch_size": 80,
 			"save_top_k": 1,
-			"learning_rate": 1e-4,
-			"weight_decay": 1e-5
+			"pretrain_learning_rate": 1e-4
+		},
+		"Finetune": {
+			"finetune_learning_rate": 2e-4,
+			"finetune_encoder_learning_rate": 1e-5,
+			"finetune_shared_bottom_learning_rate": 1e-6
 		},
 		"Predict": {
 			"num_workers": 0
